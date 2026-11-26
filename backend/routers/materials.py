@@ -95,6 +95,19 @@ def api_batch_tag(body: dict):
     return {"ok": True, "updated": n, "tag": tag}
 
 
+@router.post("/api/materials/{mid}/reparse")
+def api_reparse(mid: str):
+    """重新解析一份资料（卡在「解析中」或想补向量时用）。
+
+    解析会先删旧分块再写新的，重复调用是安全的。
+    """
+    m = store.get_material(mid)
+    if not m or m.get("deleted"):
+        raise HTTPException(404, "资料不存在")
+    core.process_material_async(mid)
+    return {"ok": True, "id": mid}
+
+
 @router.get("/api/materials/{mid}/download")
 def api_download_material(mid: str):
     mat = store.get_material(mid)

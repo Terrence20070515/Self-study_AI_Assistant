@@ -16,11 +16,25 @@ import os
 from fastapi import FastAPI
 from fastapi.staticfiles import StaticFiles
 
-from . import store
+from . import core, store
 from .routers import asm, chat, cheat, courses, kmap, materials, notes, sqltrain, settings, todos
 
 app = FastAPI(title="Self-Learning Space")
 store.init_db()
+
+
+@app.on_event("startup")
+def resume_stuck_parses():
+    """把上次进程退出时停在「解析中」的资料重新排队。
+
+    解析跑在进程内的线程里，进程一停线程就没了，而那些行还写着 processing ——
+    用户看到的是永远转圈，点哪儿都没用。这里在启动时兜一次底。
+    """
+    ids = store.stuck_processing_ids()
+    for mid in ids:
+        core.process_material_async(mid)
+    if ids:
+        print(f"[startup] 重新排队 {len(ids)} 份未解析完的资料：{', '.join(ids)}", flush=True)
 
 
 @app.middleware("http")

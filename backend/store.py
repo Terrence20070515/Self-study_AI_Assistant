@@ -1583,6 +1583,27 @@ def purge_material(mid: str) -> dict | None:
 
 # ---------- chunks / retrieval ----------
 
+def stuck_processing_ids() -> list:
+    """还在「处理中」的资料。
+
+    解析是进程内的线程，进程一停就没了 —— 这些行会永远停在 processing，
+    界面上既不能读也不能重试。启动时要把它们重新排进队列。
+    """
+    with _conn() as c:
+        return [r["id"] for r in c.execute(
+            "SELECT id FROM materials WHERE deleted=0 AND status='processing' ORDER BY created_at")]
+
+
+def materials_without_vectors() -> list:
+    """有正文但一个向量都没有的资料（模型不可用时降级入库的那批）。"""
+    with _conn() as c:
+        return [dict(r) for r in c.execute(
+            "SELECT m.id, m.orig_name, COUNT(ch.id) AS chunks FROM materials m"
+            " JOIN chunks ch ON ch.material_id = m.id"
+            " WHERE m.deleted=0 AND m.status='ready'"
+            " GROUP BY m.id HAVING SUM(ch.embedding IS NOT NULL) = 0")]
+
+
 def add_chunks(course_id: str, material_id: str, chunks: list[tuple[int, int, str, bytes]]):
     """chunks: [(page, ord, text, embedding_bytes)]
 

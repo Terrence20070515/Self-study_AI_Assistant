@@ -31,19 +31,70 @@ _embedder_lock = threading.Lock()
 # 注意：换模型必须**全量重编码** chunks.embedding —— 维度不同不能混用（见 data/reembed.py）。
 EMBED_MODEL = "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2"
 
+# fastembed 默认把模型缓存在系统临时目录（$TMPDIR/fastembed_cache），
+# macOS 会定期清理 —— 清掉之后每次启动都重新下载 224MB，网一卡解析就永远不结束。
+# 固定到项目 data/ 下，一次下载永久可用（该目录已被 .gitignore 排除）。
+EMBED_CACHE_DIR = os.path.join(
+    os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "data", "models"
+)
+os.makedirs(EMBED_CACHE_DIR, exist_ok=True)
+
 # 导入 DeepSeek SDK（延迟到使用时，避免没配 Key 时也报错）
 from openai import OpenAI  # noqa: E402
 
 
 # ---------- embedding ----------
 
-def get_embedder():
-    global _embedder
-    if _embedder is None:
-        with _embedder_lock:
-            if _embedder is None:
+# 模型文件 224MB。首次加载要下载，正常 1-2 分钟；超过这个时间基本就是卡住了。
+EMBED_LOAD_TIMEOUT = 120
+_embed_failed_at = 0.0
+_embed_fail_cooldown = 600      # 失败后 10 分钟内不再试，否则每份资料都白等一轮
+_embed_last_error = ""
+
+
+def get_embedder(timeout: float = EMBED_LOAD_TIMEOUT):
+    """取向量模型，**带超时**。
+
+    原来这里直接 `TextEmbedding(...)`：模型没缓存时会去下载，链路一抖就无限重试，
+    解析线程永远不返回，资料状态卡在「解析中」而且界面上没法自救
+    （2026-11-26 的真实事故：6 份资料卡了一周）。
+
+    现在放到子线程里加载，超时才抛异常，让调用方降级成「先入库文本、暂无向量」；
+    失败后有一段冷却期，避免连续 6 份资料每份都卡 2 分钟。
+    """
+    global _embedder, _embed_failed_at, _embed_last_error
+    if _embedder is not None:
+        return _embedder
+    with _embedder_lock:
+        if _embedder is not None:
+            return _embedder
+        if _embed_failed_at and time.time() - _embed_failed_at < _embed_fail_cooldown:
+            raise RuntimeError(f"向量模型暂不可用：{_embed_last_error}")
+
+        box: dict = {}
+
+        def _load():
+            try:
                 from fastembed import TextEmbedding
-                _embedder = TextEmbedding(model_name=EMBED_MODEL)
+                box["m"] = TextEmbedding(model_name=EMBED_MODEL,
+                                         cache_dir=str(EMBED_CACHE_DIR))
+            except BaseException as e:      # noqa: BLE001  线程里必须全接住
+                box["e"] = e
+
+        th = threading.Thread(target=_load, daemon=True)
+        th.start()
+        th.join(timeout)
+        if th.is_alive():
+            _embed_failed_at = time.time()
+            _embed_last_error = f"模型加载超过 {timeout} 秒（多半是下载卡住）"
+            raise TimeoutError(_embed_last_error)
+        if "e" in box:
+            _embed_failed_at = time.time()
+            _embed_last_error = f"{type(box['e']).__name__}: {box['e']}"
+            raise box["e"]
+        _embedder = box["m"]
+        _embed_failed_at = 0.0
+        _embed_last_error = ""
     return _embedder
 
 
@@ -267,14 +318,24 @@ def process_material(material_id: str):
             store.update_material(
                 material_id, tag=guess_tag(mat["orig_name"], pick_sample(texts))
             )
-        vecs = embed_texts(texts)
+        try:
+            vecs = embed_texts(texts)
+        except Exception as e:            # noqa: BLE001
+            # **不能因为向量化失败就把整份资料判死**：正文、注释、出题、读原文
+            # 都只依赖 chunks.text。先入库，语义检索暂时查不到它，
+            # 等模型可用后重新解析一次就能补上向量。
+            vecs = None
+            print(f"[parse] {material_id} 向量化失败，先入库文本：{type(e).__name__}: {e}", flush=True)
         rows = [
-            (chunks[i][0], i, chunks[i][1], vecs[i].tobytes())
+            (chunks[i][0], i, chunks[i][1],
+             vecs[i].tobytes() if vecs is not None else None)
             for i in range(len(chunks))
         ]
         store.add_chunks(mat["course_id"], material_id, rows)
         store.update_material(material_id, status="ready", pages=total_units)
         ready = True
+        print(f"[parse] {material_id} 完成：{len(chunks)} 块 / {total_units} 页"
+              f"{'' if vecs is not None else '（无向量）'}", flush=True)
     except Exception as e:  # noqa: BLE001
         store.update_material(material_id, status="failed", error=str(e)[:300])
     # 资料已经可用。这一步只在后台补信息，失败不影响任何功能。
