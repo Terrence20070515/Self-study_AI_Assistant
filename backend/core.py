@@ -1083,10 +1083,29 @@ _NOTE_STRUCT = (
     "然后：【本页主旨】\n用一两句中文说明这页在讲什么。\n"
     "【要点展开】\n把该页要点展开成完整、能听懂的中文句子，用 1. 2. 3. 编号；"
     "原文是外语的直接译成中文表达；该页没有文字要点就写：本页无文字要点（可能是图表页）。\n"
-    "【原文术语】\n只列该页文字中实际出现的外语术语（英语或西班牙语都算），"
-    "每条一行：• 原词（语种）：中文解释；没有就写：本页无外语术语。\n"
+    "【原文术语】\n只列该页文字中实际出现的外语术语（英语、西班牙语都算），"
+    "每条一行：• 原词：中文解释；没有就写：本页无外语术语。\n"
+    "**术语行不要标注语种** —— 不要写「（英语）」「（西班牙语）」，"
+    "读者自己分得清；每条只保留「原词：中文解释」。\n"
     "页与页之间不要加分隔符，直接连续输出，不要输出任何其他内容。\n"
 )
+
+# 模型有时仍会给术语加「（英语）」「（西班牙语）」。读者自己分得清，
+# 这个标注纯属噪音 —— 只剥术语条目行（以 • - * 开头），正文一律不动。
+_LANG_TAG_RE = re.compile(
+    r"[（(]\s*(?:英语|英文|西班牙语|西语|English|Spanish|Espa[ñn]ol)\s*[）)]"
+)
+
+
+def _strip_lang_tags(text: str) -> str:
+    lines = []
+    for line in text.split("\n"):
+        if line.lstrip()[:1] in ("•", "-", "*", "·"):
+            line = _LANG_TAG_RE.sub("", line)
+            line = re.sub(r"\s+([：:])", r"\1", line)   # 去掉标注后残留的空格
+        lines.append(line)
+    return "\n".join(lines)
+
 
 _HARD_RULE = (
     "\n\n【上一版这三页写成了原文语言，这是错误的】\n"
@@ -1127,6 +1146,8 @@ def generate_page_notes_batch(course_name: str, pages: list) -> dict:
             "1. 输出语言**只能是简体中文**。原文无论是英语、西班牙语还是中文都一样。\n"
             "2. 外语内容要读懂之后用中文讲清楚，不要逐字硬翻，不要保留整段外语原文。\n"
             "3. 唯一允许出现外语的地方是【原文术语】里的「原词」。\n"
+            "3b. 【原文术语】的每一行只写「• 原词：中文解释」，**禁止标注语种**"
+            "（不要出现「（英语）」「（西班牙语）」这类括号）。\n"
             "4. **人名、作品名、机构名保留原文写法**（如 Alauda Ruiz de Azúa、Cinco lobitos、"
             "Igloo Films），需要解释时在括号里补中文；不要音译成人名、不要把片名意译成中文 ——"
             "这门课考的是西语原名，译成中文等于帮倒忙。\n"
@@ -1183,7 +1204,7 @@ def generate_page_notes_batch(course_name: str, pages: list) -> dict:
             print(f"[notes] 重问后仍有 {sorted(p for p in drifted if p not in out)} 页不合格，留给下一轮")
 
     for p, seg in list(out.items()):
-        out[p] = _HEAD_FIX_RE.sub("【原文术语】", seg)
+        out[p] = _strip_lang_tags(_HEAD_FIX_RE.sub("【原文术语】", seg))
     return out
 
 
