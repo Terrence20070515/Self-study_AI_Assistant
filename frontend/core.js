@@ -978,6 +978,7 @@ const INK = {
   tool: "pen",
   colors: { pen: INK_PEN_COLORS[0], highlight: INK_HL_COLORS[0] },
   strokes: [], stack: [], live: null, timer: null, dirty: false,
+  erasing: false, eraseLast: null, eraseDirty: false,   // 橡皮：按住拖动连续擦
   tbEditing: null,   // 正在编辑（刚建）的文本框：渲染时要特例保留，即使它还是空的
 };
 
@@ -989,7 +990,11 @@ function syncInkBars() {
     bar.querySelectorAll("[data-tool]").forEach(b =>
       b.classList.toggle("active", b.dataset.tool === INK.tool));
   });
-  if (INK.stage) INK.stage.classList.toggle("is-pointer", INK.tool === "pointer");
+  document.querySelectorAll(".ink-stage").forEach(st => {
+    st.classList.toggle("is-pointer", INK.tool === "pointer");
+    st.classList.toggle("is-eraser", INK.tool === "eraser");
+  });
+  if (INK.tool !== "eraser") inkEraseGhost(null);
 }
 
 function inkRefreshColors() {
@@ -1072,12 +1077,18 @@ function inkAttach(stageSel, mid, statusEl, getPage) {
   INK.statusEl = statusEl || null;
   INK.getPage = getPage || null;
   if (!INK.stage) return Promise.resolve();
+  document.querySelectorAll(".ink-stage .ink-eraser-ghost").forEach(g => g.remove());
   if (!INK.stage.dataset.inkReady) {
     INK.stage.dataset.inkReady = "1";
     INK.stage.addEventListener("pointerdown", guard("开始圈画", inkDown));
     INK.stage.addEventListener("pointermove", guard("圈画中", inkMove));
     INK.stage.addEventListener("pointerup", guard("结束圈画", inkUp));
     INK.stage.addEventListener("pointercancel", guard("结束圈画", inkUp));
+    // 悬停就跟着走：橡皮模式下用户得先看清「多大一块、在哪」
+    INK.stage.addEventListener("pointermove", (e) => {
+      if (INK.tool === "eraser" && !INK.erasing) inkEraseGhost(e.clientX, e.clientY);
+    });
+    INK.stage.addEventListener("pointerleave", () => inkEraseGhost(null));
   }
   return Promise.resolve();
 }
@@ -1150,14 +1161,14 @@ function _segDist(p, a, b) {
   return Math.hypot(p[0] - (a[0] + t * vx), p[1] - (a[1] + t * vy));
 }
 
-function inkHitIndex(nx, ny) {
+function inkHitIndex(nx, ny, radiusPx = null) {
   const cv = inkCanvas();
   const w = cv.clientWidth, h = cv.clientHeight;
   const p = [nx * w, ny * h];
   for (let i = INK.strokes.length - 1; i >= 0; i--) {
     const s = INK.strokes[i];
     const sw = Math.max(1, (s.w || INK_WIDTH[s.tool] || 0.0026) * w);
-    const r = sw / 2 + 5;
+    const r = radiusPx != null ? radiusPx : sw / 2 + 5;
     const pts = s.pts.map(q => [q[0] * w, q[1] * h]);
     if (pts.length === 1) {
       if (Math.hypot(p[0] - pts[0][0], p[1] - pts[0][1]) <= r) return i;
@@ -1168,6 +1179,33 @@ function inkHitIndex(nx, ny) {
     }
   }
   return -1;
+}
+
+// ---------- 橡皮擦 ----------
+// 接触半径 9px：比指针略大一圈，但不是一大块 —— 擦得准，也不用对得死。
+const INK_ERASE_R = 9;
+
+/* 跟着指针走的橡皮形状。没按下也要显示，否则用户不知道「多大一块」。 */
+function inkEraseGhost(clientX, clientY) {
+  if (!INK.stage) return;
+  let g = INK.stage.querySelector(".ink-eraser-ghost");
+  if (clientX == null) { if (g) g.classList.add("hidden"); return; }
+  if (!g) {
+    g = document.createElement("div");
+    g.className = "ink-eraser-ghost";
+    INK.stage.appendChild(g);
+  }
+  const r = INK.stage.getBoundingClientRect();
+  g.style.transform =
+    `translate(${clientX - r.left}px, ${clientY - r.top}px) translate(-50%, -50%) rotate(-18deg)`;
+  g.classList.remove("hidden");
+}
+
+function inkEraseAt(nx, ny) {
+  const i = inkHitIndex(nx, ny, INK_ERASE_R);
+  if (i < 0) return false;
+  INK.strokes.splice(i, 1);
+  return true;
 }
 
 // ---------- 选择模式：交回浏览器原生选择 ----------
@@ -1411,9 +1449,13 @@ function inkDown(e) {
   if (x < 0 || y < 0 || x > 1 || y > 1) return;
   inkSnapshot();
   if (INK.tool === "eraser") {
-    const i = inkHitIndex(x, y);
-    if (i >= 0) { INK.strokes.splice(i, 1); inkRedraw(); inkTouch(); }
-    else INK.stack.pop();                      // 没擦到东西就不留撤销点
+    // 一次拖动 = 一个撤销点：中途擦掉的都算同一步
+    INK.erasing = true;
+    INK.eraseDirty = false;
+    INK.eraseLast = [x, y];
+    if (INK.stage.setPointerCapture) { try { INK.stage.setPointerCapture(e.pointerId); } catch (_) {} }
+    inkEraseGhost(e.clientX, e.clientY);
+    if (inkEraseAt(x, y)) { INK.eraseDirty = true; inkRedraw(); }
     return;
   }
   INK.live = {
@@ -1428,6 +1470,23 @@ function inkDown(e) {
 }
 
 function inkMove(e) {
+  if (INK.erasing) {
+    e.preventDefault();
+    const [x, y] = inkPos(e);
+    inkEraseGhost(e.clientX, e.clientY);
+    const [lx, ly] = INK.eraseLast || [x, y];
+    const w = inkCanvas().clientWidth || 1, h = inkCanvas().clientHeight || 1;
+    const px = Math.hypot((x - lx) * w, (y - ly) * h);
+    const steps = Math.max(1, Math.ceil(px / 4));   // 两帧之间可能跨过整条笔迹
+    let hit = false;
+    for (let k = 1; k <= steps; k++) {
+      const t = k / steps;
+      if (inkEraseAt(lx + (x - lx) * t, ly + (y - ly) * t)) hit = true;
+    }
+    INK.eraseLast = [x, y];
+    if (hit) { INK.eraseDirty = true; inkRedraw(); }
+    return;
+  }
   if (!INK.live) return;
   e.preventDefault();
   const [x, y] = inkPos(e);
@@ -1439,6 +1498,14 @@ function inkMove(e) {
 }
 
 function inkUp() {
+  if (INK.erasing) {
+    INK.erasing = false;
+    INK.eraseLast = null;
+    if (!INK.eraseDirty) INK.stack.pop();       // 一下没擦到，别留空撤销点
+    else inkTouch();
+    INK.eraseDirty = false;
+    return;
+  }
   if (!INK.live) return;
   const pts = INK.live.pts;
   let moved = 0;

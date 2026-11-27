@@ -1621,3 +1621,27 @@ button.wb-pick:disabled { cursor: default; opacity: .75; }
   font-style: normal; color: var(--accent);
   font-size: 10px; letter-spacing: .2px;
 }
+
+/* ===== 橡皮擦光标：一块比指针略大的橡皮，跟着走 ===== */
+.ink-stage.is-eraser { cursor: none; }
+.ink-eraser-ghost {
+  position: absolute; left: 0; top: 0;
+  width: 26px; height: 17px;
+  border-radius: 4px;
+  background: rgba(255, 255, 255, .94);
+  border: 1.5px solid #6b7280;
+  box-shadow: 0 1px 5px rgba(0, 0, 0, .28);
+  pointer-events: none;
+  z-index: 40;
+  will-change: transform;
+}
+/* 远端那一半上色，读起来才像「一块橡皮」而不是一个空框 */
+.ink-eraser-ghost::after {
+  content: "";
+  position: absolute; top: -1.5px; right: -1.5px; bottom: -1.5px;
+  width: 44%;
+  background: rgba(148, 163, 184, .55);
+  border: 1.5px solid #6b7280;
+  border-radius: 0 4px 4px 0;
+}
+.ink-eraser-ghost.hidden { display: none; }
