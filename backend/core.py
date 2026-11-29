@@ -2138,55 +2138,187 @@ def _layout_map(nodes: list) -> None:
 # 结构固定：术语 / 公式 / 代码模板 / 易错点。每一条都带页码 ——
 # 速查表的价值一半在「考前能扫一眼」，另一半在「想细看时知道翻哪页」。
 
+# 以前这里写死了「每段最多 8 条」+ 每份资料只抽 16 页，一门课上完只剩 8 个词，
+# 用户原话「词汇实在太少」。现在改成：每份资料按字数均匀抽样 → 打包成多批 →
+# 每批都要把术语收全 → 合并去重。一门大课能出几百条。
+
 CHEAT_PROMPT = (
-    "你在帮一个大学生做考前速查表。只输出 JSON，四个键：terms / formulas / code / pitfalls。\n"
-    "terms: [{\"term\":\"术语（保留英文原词）\",\"def\":\"一句中文解释\",\"page\":12,\"material\":0}]\n"
-    "formulas: [{\"expr\":\"公式或规则（用纯文本，如 R(A,B) = ...）\",\"note\":\"什么时候用\",\"page\":12,\"material\":0}]\n"
-    "code: [{\"title\":\"这段代码解决什么\",\"code\":\"代码（最多 8 行）\",\"page\":12,\"material\":0}]\n"
-    "pitfalls: [{\"text\":\"容易错/容易混的点\",\"page\":12,\"material\":0}]\n"
+    "你在帮一个大学生做考前速查表，这份表会在考场上被快速扫读。只输出 JSON，"
+    "四个键：terms / formulas / code / pitfalls。\n"
+    "为了省 token，每条用**数组**表示，不要用对象：\n"
+    "terms:     [[\"术语（英文原词 / 缩写 / 符号）\",\"一句中文解释，≤60字\",页码,资料下标]]\n"
+    "formulas:  [[\"公式或规则（纯文本，如 R(A,B) = ...）\",\"什么时候用\",页码,资料下标]]\n"
+    "code:      [[\"这段代码解决什么\",\"代码（最多 8 行）\",页码,资料下标]]\n"
+    "pitfalls:  [[\"容易错 / 容易混的点\",页码,资料下标]]\n"
     "规则：\n"
-    "1. 每段最多 8 条，宁少勿滥；没有内容的段给空数组。\n"
-    "2. page 必须是给定页码里真实存在的，不要编。\n"
-    "3. material 是资料下标（从 0 开始）。\n"
-    "4. 只写课件里确实有的，不要补充你自己的知识。\n"
+    "1. terms 要把这段材料里出现的**所有**术语、缩写、符号、函数/命令名、算法名、定理名都收进来，"
+    "包括看起来简单的；条数不设上限，宁多勿漏。同一个东西的不同写法各算一条。\n"
+    "2. formulas 最多 12 条，code 最多 8 条，pitfalls 最多 10 条；没有就给空数组。\n"
+    "3. 页码必须是我给出的行首页码，不要编；资料下标是方括号里的数字。\n"
+    "4. 解释要能独立看懂：必要时用「例：」带一个最小例子，不要写「本页介绍了…」这种空话。\n"
+    "5. 只依据给定材料，不要补充材料里没有的内容；不确定的不要写。\n"
 )
 
+CHEAT_SECTION_CAPS = {"formulas": 60, "code": 40, "pitfalls": 60}
 
-def generate_cheat(course_id: str, material_ids: list) -> list:
-    """按所选资料生成四段速查内容，返回可直接落库的 items。"""
+
+def _json_lenient(text: str) -> dict:
+    """模型输出被 max_tokens 截断时，尽量把已经完整的那部分救回来。
+
+    一整批几百条术语很容易顶到输出上限，截断后 json.loads 直接报错 ——
+    这里是「丢掉最后半条」而不是「整批作废」。
+    """
+    text = (text or "").strip()
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError:
+        pass
+    # 从后往前找最后一个能闭合的位置（只看末尾 4000 字符，别把整篇重试上千次）
+    for cut in range(len(text), max(0, len(text) - 4000), -1):
+        if text[cut - 1] in "}]":
+            try:
+                return json.loads(text[:cut] + ("}" if text[cut - 1] == "]" else ""))
+            except json.JSONDecodeError:
+                continue
+    raise ValueError(f"模型输出不是合法 JSON：{text[:120]!r}")
+
+
+def cheat_batches(material_ids: list, per_mat_chars: int = 12000,
+                  batch_chars: int = 15000):
+    """把所选资料切成人能承受的多批提示词。
+
+    每份资料按字数**均匀抽样**到 per_mat_chars：整本塞进去会超上下文，
+    只取前几页又只看得到引言（一门课的术语大多在中后段）。
+    返回 (batches, used_material_ids)，每行自带 `[资料下标] p页码:`。
+    """
+    units = build_knowledge_units(material_ids)
+    if not units:
+        return [], []
+    by_mat: dict[str, list] = {}
+    for u in units:
+        by_mat.setdefault(u["material_id"], []).append(u)
+    used = [m for m in material_ids if by_mat.get(m)]
+
+    lines_by_mat = []
+    for mid in used:
+        us = by_mat[mid]
+        total = sum(len(u["text"] or "") for u in us)
+        if total <= per_mat_chars or not us:
+            sel = us
+        else:
+            # 按「目标条数」等间隔取。按字数累加判断会把每个单元都放进来
+            # （单元动辄几百字，累计值永远追得上步长）—— 实测 21 份资料出了 75 批。
+            avg = total / len(us)
+            keep = max(1, int(per_mat_chars / max(1.0, avg)))
+            step = len(us) / float(keep)
+            sel = [us[min(len(us) - 1, int(i * step))] for i in range(keep)]
+        mi = used.index(mid)
+        lines_by_mat.append(
+            [f"[{mi}] p{u['page']}: {(u['text'] or '')[:600]}" for u in sel])
+
+    batches, cur, size = [], [], 0
+    for lines in lines_by_mat:
+        for line in lines:
+            if cur and size + len(line) + 1 > batch_chars:
+                batches.append("\n".join(cur))
+                cur, size = [], 0
+            cur.append(line)
+            size += len(line) + 1
+    if cur:
+        batches.append("\n".join(cur))
+    return batches, used
+
+
+def _cheat_key(section: str, title: str, body: str) -> tuple:
+    """去重键：同一术语在不同批次里被重复抽出是常态。
+
+    归一化要狠一点：2's complement 与 2’s complement、`LOOP` 与 LOOP 都是同一个词，
+    只去空白的话它们会并排出现两次。
+    """
+    def flat(s):
+        s = re.sub(r"[\s'‘’“”`\"\-_.]", "", s or "")
+        return s.lower()
+
+    if section == "code":                   # 代码标题会重复（「查询模板」），带上正文开头
+        return (section, flat(title) + "|" + flat(body[:60]))
+    if section == "pitfalls":               # 易错点没有标题
+        return (section, flat(body[:80]))
+    return (section, flat(title))
+
+
+def _cheat_entry(v, keys: tuple) -> dict:
+    """模型可能给数组（省 token）也可能给对象，统一成 dict 再取字段。"""
+    if isinstance(v, dict):
+        return v
+    if isinstance(v, (list, tuple)):
+        return {k: (v[i] if i < len(v) else None) for i, k in enumerate(keys)}
+    return {}
+
+
+def _cheat_collect(items: list, seen: set, data: dict, pick_material) -> None:
+    def add(section, title, body, page, material):
+        title, body = str(title or "").strip(), str(body or "").strip()
+        if not title and not body:
+            return
+        key = _cheat_key(section, title, body)
+        if key in seen:
+            return
+        seen.add(key)
+        items.append({
+            "section": section,
+            "title": title[:200],
+            "body": body[:2000],
+            "page": max(0, int(page or 0)),
+            "material_id": pick_material(material),
+        })
+
+    def as_int(v):
+        try:
+            return int(v or 0)
+        except (TypeError, ValueError):
+            return 0
+
+    for t in data.get("terms") or []:
+        t = _cheat_entry(t, ("term", "def", "page", "material"))
+        add("terms", t.get("term"), t.get("def"), as_int(t.get("page")), t.get("material"))
+    for f in data.get("formulas") or []:
+        f = _cheat_entry(f, ("expr", "note", "page", "material"))
+        add("formulas", f.get("expr"), f.get("note"), as_int(f.get("page")), f.get("material"))
+    for c in data.get("code") or []:
+        c = _cheat_entry(c, ("title", "code", "page", "material"))
+        add("code", c.get("title") or "代码", c.get("code"), as_int(c.get("page")), c.get("material"))
+    for p in data.get("pitfalls") or []:
+        p = _cheat_entry(p, ("text", "page", "material"))
+        add("pitfalls", "", p.get("text"), as_int(p.get("page")), p.get("material"))
+
+
+def _cheat_finish(items: list) -> list:
+    """封顶 + 排序：术语按字母序，考前翻起来才像速查表。"""
+    out = []
+    for sec in ("terms", "formulas", "code", "pitfalls"):
+        rows = [x for x in items if x["section"] == sec]
+        cap = CHEAT_SECTION_CAPS.get(sec)
+        if cap:
+            rows = rows[:cap]
+        if sec in ("terms", "formulas"):
+            rows.sort(key=lambda x: (x["title"] or "").lower())
+        out.extend(rows)
+    return out
+
+
+def generate_cheat(course_id: str, material_ids: list, progress=None) -> list:
+    """分批把整门课的术语扫一遍，返回可直接落库的 items。
+
+    progress(done, total) 给前端显示「第 3/14 批」—— 十几批调用要好几分钟，
+    没有进度条用户会以为卡死了。
+    """
     cfg = load_config()
     if not cfg.get("api_key"):
         raise ValueError("还没配置 API Key")
 
-    units = build_knowledge_units(material_ids)
-    by_mat: dict[str, list] = {}
-    name_of: dict[str, str] = {}
-    for u in units:
-        by_mat.setdefault(u["material_id"], []).append(u)
-        name_of[u["material_id"]] = u.get("orig_name") or ""
-
-    blocks, used = [], []
-    for mid in material_ids:
-        us = by_mat.get(mid) or []
-        if not us:
-            continue
-        step = max(1, len(us) // 16)
-        sample = us[::step][:16]
-        idx = len(used)
-        used.append(mid)
-        body = "\n".join(f"p{u['page']}: {(u['text'] or '')[:280]}" for u in sample)
-        blocks.append(f"【资料 {idx}】{name_of.get(mid, '')}\n{body}")
-    if not blocks:
+    batches, used = cheat_batches(material_ids)
+    if not batches:
         raise ValueError("所选资料还没有解析成功的正文")
-
-    resp = _client().chat.completions.create(
-        model=cfg["model"],
-        messages=[{"role": "user", "content": CHEAT_PROMPT + "\n" + "\n\n".join(blocks)}],
-        temperature=0.2,
-        max_tokens=3000,
-        response_format={"type": "json_object"},
-    )
-    data = json.loads(resp.choices[0].message.content or "{}")
 
     def pick_material(v) -> str:
         try:
@@ -2195,36 +2327,452 @@ def generate_cheat(course_id: str, material_ids: list) -> list:
             i = 0
         return used[i] if 0 <= i < len(used) else ""
 
-    def pick_page(v) -> int:
+    items, seen, errors = [], set(), []
+    total = len(batches)
+    for bi, body in enumerate(batches):
+        if progress:
+            progress(bi, total)
         try:
-            return max(0, int(v or 0))
-        except (TypeError, ValueError):
-            return 0
+            resp = _client().chat.completions.create(
+                model=cfg["model"],
+                messages=[{"role": "user", "content": CHEAT_PROMPT + "\n\n" + body}],
+                temperature=0.2,
+                max_tokens=8000,        # 一批几百条术语，6000 会被截断
+                response_format={"type": "json_object"},
+            )
+            data = _json_lenient(resp.choices[0].message.content or "{}")
+        except Exception as e:              # noqa: BLE001  单批失败不该毁掉整份表
+            errors.append(f"{type(e).__name__}: {e}"[:160])
+            continue
+        _cheat_collect(items, seen, data, pick_material)
 
-    items = []
-    for t in data.get("terms") or []:
-        term = str(t.get("term") or "").strip()
-        if term:
-            items.append({"section": "terms", "title": term[:200],
-                          "body": str(t.get("def") or "").strip()[:2000],
-                          "page": pick_page(t.get("page")), "material_id": pick_material(t.get("material"))})
-    for f in data.get("formulas") or []:
-        expr = str(f.get("expr") or "").strip()
-        if expr:
-            items.append({"section": "formulas", "title": expr[:200],
-                          "body": str(f.get("note") or "").strip()[:2000],
-                          "page": pick_page(f.get("page")), "material_id": pick_material(f.get("material"))})
-    for c in data.get("code") or []:
-        code = str(c.get("code") or "").strip()
-        if code:
-            items.append({"section": "code", "title": str(c.get("title") or "").strip()[:200] or "代码",
-                          "body": code[:2000],
-                          "page": pick_page(c.get("page")), "material_id": pick_material(c.get("material"))})
-    for p in data.get("pitfalls") or []:
-        txt = str(p.get("text") or "").strip()
-        if txt:
-            items.append({"section": "pitfalls", "title": "", "body": txt[:2000],
-                          "page": pick_page(p.get("page")), "material_id": pick_material(p.get("material"))})
+    if progress:
+        progress(total, total)
     if not items:
-        raise ValueError("模型没有给出可用内容")
-    return items
+        hint = f"（{errors[0]}）" if errors else ""
+        raise ValueError("模型没有给出可用内容" + hint)
+    return _cheat_finish(items)
+
+
+
+# ---------- 知识图：从速查表长出来 ----------
+# 不再从资料原文抽节点 —— 那是在「概括课件」，不是知识网络。
+# 现在速查表就是知识点全集，AI 负责分主题 + 说出点与点之间是什么关系。
+
+THEME_PROMPT = (
+    "下面是一门课的全部知识点标题。为它设计 10–12 个主题（每个 ≤12 个字，"
+    "像「进程调度」「内存层次」），要覆盖整门课的内容，不要出现「其他」「杂项」。\n"
+    "只输出 JSON：{\"themes\":[\"主题1\",\"主题2\", ...]}\n"
+)
+
+ASSIGN_PROMPT = (
+    "把下面每个知识点归入给定主题之一（用主题序号）。\n"
+    "硬要求：每个编号必须且只能出现一次，一个都不能漏。\n"
+    "只输出 JSON：{\"groups\":[[主题序号,[编号,...]], ...]}\n"
+)
+
+
+def _theme_taxonomy(cfg: dict, items: list, want: int = 12) -> list:
+    """先定主题表：后面所有批次都往这套名字里塞，簇名才不会一会儿一个叫法。"""
+    titles = "\n".join(
+        f"{i}. {(it.get('title') or (it.get('body') or '')[:20])}"
+        for i, it in enumerate(items, 1))
+    resp = _client().chat.completions.create(
+        model=cfg["model"],
+        messages=[{"role": "user", "content": THEME_PROMPT + "\n" + titles}],
+        temperature=0.3,
+        max_tokens=800,
+        response_format={"type": "json_object"},
+    )
+    data = _json_lenient(resp.choices[0].message.content or "{}")
+    themes = [str(t).strip()[:24] for t in (data.get("themes") or []) if str(t).strip()]
+    themes = [t for t in themes if not _is_dump_cluster(t)]
+    if len(themes) < 4:
+        raise ValueError("模型没有给出可用的主题划分")
+    return themes[:max(6, want + 4)]
+
+
+def _assign_themes(cfg: dict, lines: list, themes: list, batch: int = 80) -> list:
+    """每 80 条一批归类，输出只有编号 —— 这是保证「一个不漏」的关键。"""
+    assign: dict = {}
+    tlist = "\n".join(f"{i}={t}" for i, t in enumerate(themes))
+    n = len(lines)
+    for start in range(0, n, batch):
+        chunk = list(range(start + 1, min(start + batch, n) + 1))
+        body = "\n".join(lines[k - 1] for k in chunk)
+        resp = _client().chat.completions.create(
+            model=cfg["model"],
+            messages=[{"role": "user",
+                       "content": ASSIGN_PROMPT + f"\n主题：\n{tlist}\n\n知识点：\n{body}"}],
+            temperature=0.2,
+            max_tokens=3000,
+            response_format={"type": "json_object"},
+        )
+        data = _json_lenient(resp.choices[0].message.content or "{}")
+        for g in (data.get("groups") or []):
+            if isinstance(g, dict):
+                g = [g.get("theme") or g.get("t"), g.get("items") or g.get("ids") or []]
+            if not isinstance(g, (list, tuple)) or len(g) < 2:
+                continue
+            try:
+                ti = int(g[0])
+            except (TypeError, ValueError):
+                continue
+            if not (0 <= ti < len(themes)):
+                continue
+            for v in (g[1] or []):
+                try:
+                    k = int(v)
+                except (TypeError, ValueError):
+                    continue
+                if k in chunk and k not in assign:
+                    assign[k] = ti
+
+    clusters = []
+    for ti, name in enumerate(themes):
+        ids = [k for k in range(1, n + 1) if assign.get(k) == ti]
+        if ids:
+            clusters.append({"name": name, "ids": ids})
+    return clusters
+
+
+def _split_oversized(cfg: dict, clusters: list, lines: list, limit: int = 26) -> list:
+    """一个主题吃掉上百个点时，分区会长成两三千像素高的长条。
+
+    让模型把它再拆成 2–3 个子主题（只给它自己那批编号，输出很短）；
+    拆不动就按 18 个一组切块，至少版面不崩。
+    """
+    out = []
+    for c in clusters:
+        if len(c["ids"]) <= limit:
+            out.append(c)
+            continue
+        want = min(3, max(2, len(c["ids"]) // limit + 1))
+        body = "\n".join(lines[k - 1] for k in c["ids"] if 1 <= k <= len(lines))
+        prompt = (
+            f"主题「{c['name']}」里的知识点太多了，把它拆成 {want} 个子主题"
+            "（每个名字 ≤12 字，别再用原名字）。\n"
+            "硬要求：每个编号必须且只能出现一次。\n"
+            "只输出 JSON：{\"clusters\":[[\"子主题\",[编号,...]], ...]}\n\n" + body
+        )
+        subs = []
+        try:
+            resp = _client().chat.completions.create(
+                model=cfg["model"],
+                messages=[{"role": "user", "content": prompt}],
+                temperature=0.2,
+                max_tokens=2500,
+                response_format={"type": "json_object"},
+            )
+            got = _json_lenient(resp.choices[0].message.content or "{}")
+            subs = [x for x in _normalize_clusters(got.get("clusters") or [], len(lines))
+                    if not _is_dump_cluster(x["name"])]
+        except Exception:                 # noqa: BLE001  拆不动就走切块兜底
+            subs = []
+        if len(subs) >= 2:
+            out.extend(subs)
+        else:
+            for i in range(0, len(c["ids"]), 18):
+                chunk = c["ids"][i:i + 18]
+                suffix = f" {i // 18 + 1}" if len(c["ids"]) > 18 else ""
+                out.append({"name": (c["name"] + suffix)[:24], "ids": chunk})
+    return out
+
+MAP_EDGE_PROMPT = (
+    "下面是这门课的全部知识点（编号、所在簇、标题、解释）。给它们加连线。\n"
+    "类型只能取这五种：\n"
+    "  depends  —— 前者是理解后者的基础\n"
+    "  prereq   —— 前者是后者严格意义上的前置知识\n"
+    "  contrast —— 容易混淆，通常放在一起对比\n"
+    "  apply    —— 前者是解决后者 / 实现后者时用到的方法或工具\n"
+    "  cause    —— 前者导致后者的结果\n"
+    "方向：a → b 表示「a 是前提 / 原因 / 工具」。\n"
+    "要求：\n"
+    "1. 连线总数约为知识点数的 1.2–1.8 倍；每个知识点至少被连一次。\n"
+    "2. 只连真的有关的；跨簇的连线尤其重要（那是这张图的价值所在）。\n"
+    "3. 同一对知识点最多一条线。\n"
+    "只输出 JSON，用数组省 token：{\"edges\":[[a,b,\"kind\"], ...]}\n"
+)
+
+MAP_EDGE_KINDS = {"depends", "prereq", "contrast", "apply", "cause"}
+CHEAT_SECTION_LABEL = {"terms": "术语", "formulas": "公式", "code": "代码", "pitfalls": "易错"}
+
+# 分区布局常数，前端画格子要跟这里对齐（节点宽 190 / 高 44）
+_MAP_COLS = 3
+_MAP_REGION_W = 650
+_MAP_COL_GAP = 80
+_MAP_ROW_GAP = 90
+_MAP_ITEM_COLS = 3
+_MAP_ITEM_W = 190
+_MAP_ITEM_H = 44
+_MAP_GAP_X, _MAP_GAP_Y = 14, 34
+_MAP_PAD = 26
+
+
+def generate_map_from_cheat(course_id: str, items: list) -> dict:
+    """把（几乎）全部速查条目变成节点：定主题 → 逐批归类 → 连线。
+
+    为什么分三步：让模型一次「分组 + 连线」时输出太长，它会**只归一部分点**
+    （实测 278 条只归了 139 条，剩下全堆进「其他」）。现在的做法是
+    ① 先定一套固定的主题名（10~12 个），② 每 80 条一批往里塞（输出只有编号，
+    漏不掉），③ 最后单独跑连线。每步输出都短，覆盖率才守得住。
+    """
+    cfg = load_config()
+    if not cfg.get("api_key"):
+        raise ValueError("还没配置 API Key")
+    items = list(items)[:900]
+    if not items:
+        raise ValueError("速查表还是空的 —— 先生成速查表，再让它长成知识图")
+
+    lines = []
+    for i, it in enumerate(items, 1):
+        sec = CHEAT_SECTION_LABEL.get(it.get("section") or "", "")
+        title = it.get("title") or (it.get("body") or "")[:24]
+        note = re.sub(r"\s+", " ", it.get("body") or "")[:70]
+        lines.append(f"{i}. [{sec}] {title}：{note}")
+    listing = "\n".join(lines)
+
+    # ① 主题表：先把整门课切成固定的 10~12 个主题，后面每批都往这套名字里塞
+    themes = _theme_taxonomy(cfg, items)
+    # ② 逐批归类
+    clusters = _assign_themes(cfg, lines, themes)
+    # ②b 有个主题吃掉太多点时再拆一层：区域高度不能失控
+    clusters = _split_oversized(cfg, clusters, lines)
+    # ③ 连线：带上「主题 → 编号」，跨主题关系才有依据
+    cl_lines = "\n".join(
+        f"- {c['name']}：{','.join(str(k) for k in c['ids'])}" for c in clusters)
+    resp2 = _client().chat.completions.create(
+        model=cfg["model"],
+        messages=[{"role": "user", "content": MAP_EDGE_PROMPT
+                   + "\n\n【知识点】\n" + listing
+                   + "\n\n【主题划分】\n" + cl_lines}],
+        temperature=0.2,
+        max_tokens=8000,
+        response_format={"type": "json_object"},
+    )
+    edge_data = _json_lenient(resp2.choices[0].message.content or "{}")
+
+    data = {"clusters": clusters, "edges": edge_data.get("edges") or []}
+    nodes, edges = _build_map_graph(items, data)
+    _layout_map_clusters(nodes, edges)
+    return {"nodes": nodes, "edges": edges}
+
+
+def _normalize_clusters(raw: list, n: int) -> list:
+    """把模型的簇输出统一成 [{'name', 'ids'}]，并按出现顺序去重。"""
+    out, used = [], set()
+    for c in raw:
+        if isinstance(c, dict):
+            name, ids = c.get("name"), c.get("items") or c.get("ids") or []
+        elif isinstance(c, (list, tuple)) and len(c) >= 2:
+            name, ids = c[0], c[1] or []
+        else:
+            continue
+        name = str(name or "").strip()[:24]
+        keep = []
+        for v in ids:
+            try:
+                k = int(v)
+            except (TypeError, ValueError):
+                continue
+            if 1 <= k <= n and k not in used:
+                used.add(k)
+                keep.append(k)
+        if name and keep:
+            out.append({"name": name, "ids": keep})
+    return out
+
+
+def _is_dump_cluster(name: str) -> bool:
+    """「其他 / 杂项 / 未分类」这类筐：模型分类偷懒的产物，不能当真主题。"""
+    n = (name or "").strip()
+    return any(t in n for t in ("其他", "其它", "杂项", "未分类", "补充", "misc", "other"))
+
+
+def _build_map_graph(items: list, data: dict) -> tuple:
+    """把模型输出翻译成「簇节点 → 条目节点 + 语义连线」。"""
+    n = len(items)
+    clusters = _normalize_clusters(data.get("clusters") or [], n)
+    # 硬上限：一个分区最多 30 个点（约 10 行）。模型偶尔会把一半知识点塞进
+    # 一个主题，那会让分区变成两三千像素高的长条 —— 这里不靠模型自觉。
+    capped = []
+    for c in clusters:
+        if len(c["ids"]) <= 30:
+            capped.append(c)
+            continue
+        for i in range(0, len(c["ids"]), 18):
+            capped.append({"name": f"{c['name']} {i // 18 + 1}"[:24],
+                           "ids": c["ids"][i:i + 18]})
+    clusters = capped
+    assign: dict = {}
+    for ci, c in enumerate(clusters):
+        for k in c["ids"]:
+            assign[k] = ci
+
+    # 模型漏掉的条目：绝不能从图上消失。量大就拆几个小簇，
+    # 否则一个「其他知识点」会变成 47 行高的巨型区域，把版面顶穿。
+    missed = [k for k in range(1, n + 1) if k not in assign]
+    for chunk_i in range(0, len(missed), 20):
+        chunk = missed[chunk_i:chunk_i + 20]
+        name = "其他知识点" if len(missed) <= 20 else f"其他知识点 {chunk_i // 20 + 1}"
+        clusters.append({"name": name, "ids": chunk})
+        for k in chunk:
+            assign[k] = len(clusters) - 1
+
+    nodes = []
+    for c in clusters:
+        nodes.append({
+            "label": c["name"], "note": f"{len(c['ids'])} 个知识点",
+            "is_group": 1, "parent": -1, "material_id": "", "page": 0,
+        })
+    base = len(nodes)
+    for k, it in enumerate(items, 1):
+        title = (it.get("title") or "").strip()
+        body = re.sub(r"\s+", " ", it.get("body") or "").strip()
+        # 节点上只放得下一行：易错点没有标题，取第一个分句当名字。
+        # 整句硬塞进去会被裁成「…，如」这种半截话。
+        if title:
+            label = title[:30]
+        else:
+            label = (re.split(r"[，,。;；、:：]", body)[0][:14] or "知识点")
+        nodes.append({
+            "label": label,
+            "note": body[:200],
+            "is_group": 0,
+            "parent": assign.get(k, 0),
+            "material_id": it.get("material_id") or "",
+            "page": int(it.get("page") or 0),
+        })
+
+    edges, seen = [], set()
+    for e in (data.get("edges") or []):
+        if isinstance(e, dict):
+            a, b, kind = e.get("a"), e.get("b"), e.get("kind")
+        elif isinstance(e, (list, tuple)) and len(e) >= 2:
+            a, b = e[0], e[1]
+            kind = e[2] if len(e) > 2 else "depends"
+        else:
+            continue
+        try:
+            a, b = int(a), int(b)
+        except (TypeError, ValueError):
+            continue
+        if not (1 <= a <= n and 1 <= b <= n) or a == b:
+            continue
+        kind = kind if kind in MAP_EDGE_KINDS else "depends"
+        key = (min(a, b), max(a, b), kind)
+        if key in seen:
+            continue
+        seen.add(key)
+        edges.append({"from": base + a - 1, "to": base + b - 1, "kind": kind})
+
+    # 每个知识点都要有线：模型漏掉的，挂到同簇里连接最多的那个点上。
+    # 图上孤零零一个方块，等于告诉用户「这个点不重要」。
+    deg: dict = {}
+    for e in edges:
+        deg[e["from"]] = deg.get(e["from"], 0) + 1
+        deg[e["to"]] = deg.get(e["to"], 0) + 1
+    for k in range(1, n + 1):
+        idx = base + k - 1
+        if deg.get(idx):
+            continue
+        peers = [base + j - 1 for j in clusters[assign[k]]["ids"] if j != k]
+        if peers:
+            best = max(peers, key=lambda p: (deg.get(p, 0), -p))
+            edges.append({"from": best, "to": idx, "kind": "depends"})
+            deg[best] = deg.get(best, 0) + 1
+            deg[idx] = 1
+        else:                            # 簇里只有它一个：连到簇标题，别留孤点
+            edges.append({"from": assign[k], "to": idx, "kind": "belongs"})
+    return nodes, edges
+
+
+def _layout_map_clusters(nodes: list, edges: list = None) -> None:
+    """分区排布：每个主题一块网格区域，关联强的主题排在相邻格子。
+
+    以前那套「叶子顺序定 x」的树形布局，几百个节点会排成两万像素长条。
+    现在先按主题之间的连线强度排个顺序（贪心：每一步挑和上一个主题连得最紧的），
+    再按蛇形铺进格子 —— 相关主题挨着，跨主题的线就不会横穿整张图。
+
+    试过真做力导向，但几百像素见方的矩形块互相排斥很容易发散（实测坐标跑到 4 万），
+    还得再写一套约束；贪心排序 + 蛇形格子确定、可复现，效果也够。
+    """
+    groups = [n for n in nodes if n.get("is_group")]
+    if not groups:
+        return
+    kids: dict = {}
+    for i, n in enumerate(nodes):
+        if not n.get("is_group"):
+            kids.setdefault(int(n.get("parent") or 0), []).append(i)
+
+    sizes = []
+    for gi in range(len(groups)):
+        rows = max(1, -(-len(kids.get(gi, [])) // _MAP_ITEM_COLS))
+        sizes.append((_MAP_REGION_W, 144 + (rows - 1) * (_MAP_ITEM_H + _MAP_GAP_Y)))
+
+    # 主题之间的连接强度：nodes 里的 parent 就是簇下标，edges 里的 from/to
+    # 是节点下标 —— 全程用下标，别去摸 id（草稿节点还没有 id）
+    weight: dict = {}
+    parent_g: dict = {}
+    for i, n in enumerate(nodes):
+        if n.get("is_group"):
+            continue
+        p = int(n.get("parent") or 0)
+        if 0 <= p < len(groups):
+            parent_g[i] = p
+    for e in (edges or []):
+        a, b = e.get("from"), e.get("to")
+        if a is None or b is None:
+            continue
+        ga, gb = parent_g.get(a), parent_g.get(b)
+        if ga is None or gb is None or ga == gb:
+            continue
+        key = (min(ga, gb), max(ga, gb))
+        weight[key] = weight.get(key, 0) + 1
+
+    order = _greedy_cluster_order(len(groups), weight)
+    # 列数随主题数走：几十个分区还排 4 列，画布会变成两三万像素的长条。
+    # 目标接近方形，肉眼（和滚轮）都好处理。
+    cols = max(3, min(7, int((len(groups) * 1.15) ** 0.5 + 0.5)))
+
+    row_y = 60.0
+    for ri in range(0, len(order), cols):
+        row = order[ri:ri + cols]
+        row_h = max(sizes[gi][1] for gi in row)
+        for ci, gi in enumerate(row):
+            # 蛇形：奇数行反向，相邻行的首尾不会隔着整行远
+            col = ci if (ri // cols) % 2 == 0 else len(row) - 1 - ci
+            x0 = 60 + col * (_MAP_REGION_W + _MAP_COL_GAP)
+            y0 = row_y
+            g = groups[gi]
+            g["x"] = round(x0 + _MAP_REGION_W / 2, 1)
+            g["y"] = round(y0 + 34, 1)
+            for mi, ni in enumerate(kids.get(gi, [])):
+                r, c = divmod(mi, _MAP_ITEM_COLS)
+                nodes[ni]["x"] = float(x0 + _MAP_PAD + _MAP_ITEM_W / 2
+                                       + c * (_MAP_ITEM_W + _MAP_GAP_X))
+                nodes[ni]["y"] = float(y0 + 96 + r * (_MAP_ITEM_H + _MAP_GAP_Y))
+        row_y += row_h + _MAP_ROW_GAP
+
+    for n in nodes:
+        n["x"] = float(n.get("x") or 0)
+        n["y"] = float(n.get("y") or 0)
+
+
+def _greedy_cluster_order(n: int, weight: dict) -> list:
+    """按「和上一个排好的是不是连得紧」排序，让相关主题落在相邻格子。"""
+    adj = [dict() for _ in range(n)]
+    for (a, b), w in weight.items():
+        if 0 <= a < n and 0 <= b < n:
+            adj[a][b] = w
+            adj[b][a] = w
+    if n == 0:
+        return []
+    start = max(range(n), key=lambda i: (sum(adj[i].values()), -i))
+    order, left = [start], set(range(n)) - {start}
+    while left:
+        last = order[-1]
+        nxt = max(left, key=lambda j: (adj[last].get(j, 0), sum(adj[j].values()), -j))
+        order.append(nxt)
+        left.remove(nxt)
+    return order

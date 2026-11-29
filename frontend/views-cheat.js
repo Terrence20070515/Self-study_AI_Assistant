@@ -1,8 +1,12 @@
 /* 速查表：四段（术语/公式/代码/易错点），每条挂页码可跳。
    应用内可编辑 —— 考前一周发现自己老忘某个点，就加一行进去；
-   PDF 是终点，可改的页面才是过程。 */
+   PDF 是终点，可改的页面才是过程。
 
-const cheatState = { courseId: null, course: null, items: [], counts: {}, busy: false };
+   生成是分段跑的（一门大课 8~14 批模型调用，几百条术语），
+   所以面板上要有进度：没有进度条，人只会以为卡死了。 */
+
+const cheatState = { courseId: null, course: null, items: [], counts: {}, countsAll: {},
+                     job: null, poll: null, q: "" };
 
 const CHEAT_SECTIONS = [
   ["terms", "术语表"],
@@ -61,9 +65,17 @@ async function loadCheat(cid) {
   const co = cheatState.course || courseState.list.find((c) => c.id === cid);
   $("#cheat-title").textContent = co ? co.code : "";
   renderCheat();
+  // 任务可能是在别的入口（或上一次停留）起的：进来就接着跟进度
+  if (data.job && data.job.running) startCheatPoll(data.job);
 }
 
 /* ---------------- 渲染 ---------------- */
+
+function cheatMatches(it, q) {
+  if (!q) return true;
+  const hay = `${it.title || ""} ${it.body || ""}`.toLowerCase();
+  return q.toLowerCase().split(/\s+/).every((w) => hay.includes(w));
+}
 
 function cheatItemEl(it, idx) {
   const row = document.createElement("div");
@@ -157,27 +169,48 @@ async function saveCheatField(row, el) {
 
 function renderCheat() {
   const box = $("#cheat-body");
-  box.innerHTML = "";
+  const q = cheatState.q.trim();
+  const total = cheatState.items.length;
   // 没内容就没有可导出的东西，按钮直接不出现（不是灰着 —— 灰着会让人去点）
-  $("#cheat-pdf").classList.toggle("hidden", cheatState.items.length === 0);
-  if (!cheatState.items.length) {
+  $("#cheat-pdf").classList.toggle("hidden", total === 0);
+  box.innerHTML = "";
+
+  if (!total) {
+    $("#cheat-count").textContent = "";
     box.innerHTML = `<div class="material-empty">还没有内容。点「AI 生成」勾几份资料，
       或者「＋ 加一条」自己写。</div>`;
     return;
   }
+
+  // 分段计数放标题右边：术语几百条时，「哪段有多少」比总数更有用
+  const parts = CHEAT_SECTIONS
+    .map(([sec, label]) => [label, cheatState.counts[sec] || 0])
+    .filter(([, n]) => n > 0)
+    .map(([label, n]) => `${label} ${n}`);
+  $("#cheat-count").textContent = `共 ${total} 条` + (parts.length ? ` · ${parts.join(" / ")}` : "");
+
+  let shown = 0;
   for (const [sec, label] of CHEAT_SECTIONS) {
-    const rows = cheatState.items.filter((x) => x.section === sec);
+    const all = cheatState.items.filter((x) => x.section === sec);
+    const rows = all.filter((x) => cheatMatches(x, q));
     if (!rows.length) continue;
+    shown += rows.length;
     const block = document.createElement("section");
     block.className = "cheat-sec";
     const head = document.createElement("div");
     head.className = "cheat-sec-head";
-    head.innerHTML = `<b>${label}</b><span class="muted">${rows.length} 条</span>
+    const cnt = q ? `${rows.length} / ${all.length} 条` : `${all.length} 条`;
+    head.innerHTML = `<b>${label}</b><span class="muted">${cnt}</span>
       <button class="btn btn-ghost btn-sm" data-add="${sec}">＋ 加一条</button>`;
     block.appendChild(head);
     head.querySelector("[data-add]").onclick = guard("加一条", () => addCheatItem(sec));
     rows.forEach((it, i) => block.appendChild(cheatItemEl(it, i + 1)));
     box.appendChild(block);
+  }
+  if (!shown) {
+    box.innerHTML = `<div class="material-empty">没有匹配「${esc(q)}」的条目</div>`;
+  } else if (q) {
+    $("#cheat-count").textContent = `匹配 ${shown} 条 / 共 ${total} 条`;
   }
 }
 
@@ -189,6 +222,7 @@ async function addCheatItem(section) {
     body: JSON.stringify({ section, title: "", body: "" }),
   });
   cheatState.items.push(it);
+  cheatState.counts[section] = (cheatState.counts[section] || 0) + 1;
   renderCheat();
   // 新条目直接把光标放进标题里
   const row = document.querySelector(`.cheat-item[data-id="${it.id}"] .cheat-title`);
@@ -196,8 +230,9 @@ async function addCheatItem(section) {
 }
 
 $("#dash-cheat").onclick = guard("打开速查表", openCheat);
-$("#cheat-back").onclick = () => showHome();
+$("#cheat-back").onclick = () => { stopCheatPoll(); showHome(); };
 $("#cheat-switch").onclick = guard("换课程", () => {
+  stopCheatPoll();
   cheatState.courseId = null;
   cheatState.items = [];
   $("#cheat-panel").classList.add("hidden");
@@ -207,7 +242,59 @@ $("#cheat-switch").onclick = guard("换课程", () => {
 });
 $("#cheat-add").onclick = guard("加一条", () => addCheatItem("terms"));
 
-/* ---------------- 生成 ---------------- */
+// 搜索：术语几百条，没有搜索框等于没有速查表
+let cheatSearchTimer = null;
+$("#cheat-search").addEventListener("input", (e) => {
+  cheatState.q = e.target.value || "";
+  clearTimeout(cheatSearchTimer);
+  cheatSearchTimer = setTimeout(renderCheat, 120);
+});
+
+/* ---------------- 生成（后台任务 + 进度） ---------------- */
+
+function renderCheatJob(st) {
+  const el = $("#cheat-job");
+  const btn = $("#cheat-gen");
+  if (st && st.running) {
+    el.classList.remove("hidden");
+    el.textContent = `生成中 ${st.done}/${st.total} 批…`;
+    btn.disabled = true;
+    btn.textContent = "生成中…";
+  } else {
+    el.classList.add("hidden");
+    el.textContent = "";
+    btn.disabled = false;
+    btn.textContent = "AI 生成";
+  }
+}
+
+function stopCheatPoll() {
+  if (cheatState.poll) { clearInterval(cheatState.poll); cheatState.poll = null; }
+}
+
+function startCheatPoll(initial) {
+  stopCheatPoll();
+  renderCheatJob(initial);
+  const tick = async () => {
+    let st;
+    try {
+      st = await api(`/api/courses/${cheatState.courseId}/cheat/status`);
+    } catch (e) { return; }
+    renderCheatJob(st);
+    if (st.running) return;
+    stopCheatPoll();
+    if (st.error) {
+      toast(`生成失败：${st.error}`);
+      renderCheatJob(null);
+      return;
+    }
+    await loadCheat(cheatState.courseId);
+    renderCheatJob(null);
+    if (st.added) toast(`生成了 ${st.added} 条`);
+  };
+  cheatState.poll = setInterval(tick, 1500);
+  tick();
+}
 
 $("#cheat-gen").onclick = guard("生成速查表", async () => {
   if (!cheatState.courseId) return;
@@ -229,7 +316,7 @@ $("#cheat-gen").onclick = guard("生成速查表", async () => {
     const row = document.createElement("label");
     row.className = "kg-mat-row";
     row.innerHTML = `<input type="checkbox" value="${esc(m.id)}"`
-      + (saved.includes(m.id) ? " checked" : "") + `>
+      + (saved.length ? (saved.includes(m.id) ? " checked" : "") : " checked") + `>
       <span>${esc(m.orig_name)}</span>`;
     box.appendChild(row);
   }
@@ -242,17 +329,14 @@ $("#cheat-gen-go").onclick = guard("生成速查表", async () => {
   if (cheatState.items.length && !confirm("会覆盖当前速查表的全部内容，继续？")) return;
   storage.set(`cheat-gen-${cheatState.courseId}`, JSON.stringify(ids));
   const btn = $("#cheat-gen-go");
-  btn.disabled = true; btn.textContent = "生成中…";
+  btn.disabled = true; btn.textContent = "提交中…";
   try {
     const r = await api(`/api/courses/${cheatState.courseId}/cheat/generate`, {
       method: "POST", headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ material_ids: ids }),
     });
-    cheatState.items = r.data.items || [];
-    cheatState.counts = r.data.counts || {};
     closeModal("#modal-cheat-gen");
-    renderCheat();
-    toast(`生成了 ${r.added} 条`);
+    startCheatPoll(r.status || { running: true, done: 0, total: 0 });
   } catch (e) {
     toast(`生成失败：${e.message}`);
   } finally {

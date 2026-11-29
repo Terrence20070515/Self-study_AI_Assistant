@@ -31,6 +31,7 @@ def api_map_add_node(cid: str, body: dict):
         parent_id=int(body.get("parent_id") or 0),
         x=float(body.get("x") or 0),
         y=float(body.get("y") or 0),
+        note=str(body.get("note") or "")[:400],
     )
 
 
@@ -75,6 +76,30 @@ def api_map_delete_edge(eid: int):
     if not store.kg_delete_edge(eid):
         raise HTTPException(404, "连线不存在")
     return {"ok": True}
+
+
+@router.post("/api/courses/{cid}/map/from-cheat")
+def api_map_from_cheat(cid: str, body: dict):
+    """以速查表为知识点全集，让模型给出主题簇与语义连线，整张图重建。
+
+    和按资料起草的区别：这里节点不是「概括出来的章节名」，而是速查表里每一条
+    具体术语/公式/代码/易错点，AI 只负责分主题和说清点与点之间的关系。
+    """
+    course_or_404(cid)
+    items = store.cheat_list(cid)["items"]
+    if not items:
+        raise HTTPException(400, "速查表还是空的 —— 先去速查表生成，再回来长知识图")
+    try:
+        built = core.generate_map_from_cheat(cid, items)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    except Exception as e:                      # 模型/网络问题：给用户一句能懂的
+        raise HTTPException(502, f"生成失败：{type(e).__name__}")
+    if not bool(body.get("replace", True)) and store.kg_has_nodes(cid):
+        raise HTTPException(400, "图上已有内容")
+    stat = store.kg_replace(cid, built["nodes"], built["edges"])
+    return {"ok": True, "nodes": stat["nodes"], "edges": stat["edges"],
+            "map": store.kg_get(cid)}
 
 
 @router.post("/api/courses/{cid}/map/draft")

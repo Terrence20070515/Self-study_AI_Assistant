@@ -4,7 +4,7 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>Self-Learning Space</title>
-<link rel="stylesheet" href="main.css?v=20261129k">
+<link rel="stylesheet" href="main.css?v=20261129S">
 </head>
 <body>
 <div class="layout">
@@ -327,8 +327,10 @@
 
       <section class="panel hidden" id="cheat-panel">
         <div class="panel-head">
-          <h3>速查页</h3>
+          <h3>速查页 <span class="muted" id="cheat-count"></span></h3>
           <div class="panel-tools">
+            <span class="cheat-job hidden" id="cheat-job"></span>
+            <input id="cheat-search" class="cheat-search" placeholder="搜索术语 / 公式…">
             <button id="cheat-gen" class="btn btn-outline btn-sm">AI 生成</button>
             <button id="cheat-add" class="btn btn-ghost btn-sm">＋ 加一条</button>
           </div>
@@ -342,7 +344,7 @@
       <header class="course-header">
         <div>
           <h1>知识图 <span class="wb-tag" id="kg-title"></span></h1>
-          <div class="course-sub">拖动节点摆位置 · 双击改文字 · 点一下跳到原文那一页 · 连线要先选类型</div>
+          <div class="course-sub">从速查表长出来 · 拖动摆位置 · 双击改文字 · 点节点看解释 / 去原文</div>
         </div>
         <div class="course-actions">
           <button id="kg-switch" class="btn btn-ghost hidden">换课程</button>
@@ -359,20 +361,31 @@
 
       <section class="panel hidden" id="kg-panel">
         <div class="panel-head">
-          <h3>画布</h3>
+          <h3>画布 <span class="muted" id="kg-count"></span></h3>
           <div class="panel-tools">
+            <input id="kg-search" class="kg-search" placeholder="搜索知识点">
+            <span class="kg-zoom">
+              <button id="kg-zoom-out" class="btn btn-outline btn-sm">－</button>
+              <span id="kg-zoom-pct">100%</span>
+              <button id="kg-zoom-in" class="btn btn-outline btn-sm">＋</button>
+            </span>
             <button id="kg-add-node" class="btn btn-outline btn-sm">＋ 新节点</button>
             <span class="kg-kinds" id="kg-kinds">
               <button class="btn btn-outline btn-sm" data-kind="belongs">属于</button>
               <button class="btn btn-outline btn-sm" data-kind="depends">依赖</button>
+              <button class="btn btn-outline btn-sm" data-kind="prereq">前置</button>
+              <button class="btn btn-outline btn-sm" data-kind="apply">应用</button>
+              <button class="btn btn-outline btn-sm" data-kind="cause">因果</button>
               <button class="btn btn-outline btn-sm" data-kind="contrast">对比</button>
             </span>
-            <button id="kg-draft" class="btn btn-ghost btn-sm">AI 起草原图</button>
+            <button id="kg-from-cheat" class="btn btn-primary btn-sm">从速查表生成</button>
+            <button id="kg-draft" class="btn btn-ghost btn-sm">按资料起草</button>
           </div>
         </div>
         <div id="kg-hint" class="kg-hint hidden"></div>
         <div id="kg-tools" class="kg-tools hidden">
           <span id="kg-sel-label" class="kg-sel-label"></span>
+          <span id="kg-sel-note" class="kg-sel-note"></span>
           <button id="kg-edit-label" class="btn btn-ghost btn-sm">改文字</button>
           <button id="kg-add-child" class="btn btn-ghost btn-sm">加子节点</button>
           <button id="kg-goto" class="btn btn-ghost btn-sm">去原文</button>
@@ -381,7 +394,7 @@
         <div class="kg-stage" id="kg-stage">
           <svg id="kg-svg" xmlns="http://www.w3.org/2000/svg"></svg>
           <div class="kg-empty" id="kg-empty">
-            这张图还是空的。点「AI 起草原图」勾几份资料先起个草，也可以自己加节点。
+            这张图还是空的。先去「速查表」把术语生成出来，回来点「从速查表生成」，图就长出来了。
           </div>
         </div>
       </section>
@@ -649,7 +662,8 @@
   <div class="modal-card kg-draft-card">
     <h3>生成速查表</h3>
     <div class="muted" style="margin-bottom:10px">
-      勾几份资料（不必全选）。会覆盖当前速查表的内容 —— 生成后仍可逐条改。
+      勾几份资料（建议全选）。会分段把整门课的术语扫一遍，几百条不是问题，通常要几分钟。
+      会覆盖当前速查表的内容 —— 生成后仍可逐条改。
     </div>
     <div id="cheat-mat-list" class="kg-mat-list"></div>
     <div class="modal-actions">
@@ -662,9 +676,10 @@
 <!-- AI 起草原图：勾选资料 -->
 <div id="modal-kg-draft" class="modal hidden">
   <div class="modal-card kg-draft-card">
-    <h3>AI 起草原图</h3>
+    <h3>按资料起草</h3>
     <div class="muted" style="margin-bottom:10px">
-      勾几份资料（不必全选）。每份出 5–8 个节点、最多 3 层，追加到现有图上。
+      勾几份资料，按章节概括出节点（每份 5–8 个），追加到现有图上。
+      想让每个知识点都上图，用「从速查表生成」。
     </div>
     <div id="kg-mat-list" class="kg-mat-list"></div>
     <div class="modal-actions">
@@ -892,17 +907,17 @@
     }, 3000);
   });
 </script>
-<script src="core.js?v=20261129k"></script>
-  <script src="views-home.js?v=20261129k"></script>
-  <script src="views-course.js?v=20261129k"></script>
-  <script src="views-quiz.js?v=20261129k"></script>
-  <script src="views-quizpage.js?v=20261129k"></script>
-  <script src="views-asm.js?v=20261129k"></script>
-  <script src="views-wrong.js?v=20261129k"></script>
-  <script src="views-map.js?v=20261129k"></script>
-  <script src="views-sqltrain.js?v=20261129k"></script>
-  <script src="views-cheat.js?v=20261129k"></script>
-  <script src="views-tools.js?v=20261129M"></script>
-  <script src="main.js?v=20261129k"></script>
+<script src="core.js?v=20261129S"></script>
+  <script src="views-home.js?v=20261129S"></script>
+  <script src="views-course.js?v=20261129S"></script>
+  <script src="views-quiz.js?v=20261129S"></script>
+  <script src="views-quizpage.js?v=20261129S"></script>
+  <script src="views-asm.js?v=20261129S"></script>
+  <script src="views-wrong.js?v=20261129S"></script>
+  <script src="views-map.js?v=20261129S"></script>
+  <script src="views-sqltrain.js?v=20261129S"></script>
+  <script src="views-cheat.js?v=20261129S"></script>
+  <script src="views-tools.js?v=20261129S"></script>
+  <script src="main.js?v=20261129S"></script>
 </body>
 </html>

@@ -359,6 +359,15 @@ def _migrate():
         if c.execute("SELECT COUNT(*) AS n FROM todos WHERE ord != 0").fetchone()["n"] == 0:
             c.execute("UPDATE todos SET ord = id")
 
+        # 知识图：节点补「一句话解释」与「是不是主题簇」两列。
+        # 图从速查表长出来以后，只写术语名太干；主题簇要画成分区标题，
+        # 和普通知识点不是同一种东西，前端得能分开。
+        kcols = {r["name"] for r in c.execute("PRAGMA table_info(kg_nodes)").fetchall()}
+        if kcols and "note" not in kcols:
+            c.execute("ALTER TABLE kg_nodes ADD COLUMN note TEXT NOT NULL DEFAULT ''")
+        if kcols and "is_group" not in kcols:
+            c.execute("ALTER TABLE kg_nodes ADD COLUMN is_group INTEGER NOT NULL DEFAULT 0")
+
         # page_notes 老库没有 lang 列 → 重建表（SQLite 改不了主键）。
         # 已有注释全部认定为中文 —— 这几百上千条是用户看着读过的，一条都不能丢。
         pncols = {r["name"] for r in c.execute("PRAGMA table_info(page_notes)").fetchall()}
@@ -1319,15 +1328,17 @@ def focus_summary(days: int = 7) -> dict:
 # ---------- 知识图 ----------
 # 一门课一张，长期维护。节点只表示「知识点」，不挂进度/正确率/页码统计
 # —— 用户明确说过那些对他没意义，只有「点节点跳页码」有用。
+# 连线语义从三种扩到六种：只给「属于/依赖/对比」时，AI 会把所有关系都塞进
+# 「依赖」这一个筐，图上看着有线、其实说不出差在哪。
 
-EDGE_KINDS = {"belongs", "depends", "contrast"}
-NODE_FIELDS = {"label", "material_id", "page", "parent_id", "x", "y"}
+EDGE_KINDS = {"belongs", "depends", "contrast", "prereq", "apply", "cause"}
+NODE_FIELDS = {"label", "material_id", "page", "parent_id", "x", "y", "note", "is_group"}
 
 
 def kg_get(course_id: str) -> dict:
     with _conn() as c:
         nodes = [dict(r) for r in c.execute(
-            "SELECT id, label, material_id, page, parent_id, x, y FROM kg_nodes"
+            "SELECT id, label, material_id, page, parent_id, x, y, note, is_group FROM kg_nodes"
             " WHERE course_id=? ORDER BY id", (course_id,))]
         edges = [dict(r) for r in c.execute(
             "SELECT id, from_id, to_id, kind FROM kg_edges WHERE course_id=? ORDER BY id",
@@ -1336,17 +1347,20 @@ def kg_get(course_id: str) -> dict:
 
 
 def kg_add_node(course_id: str, label: str = "", material_id: str = "",
-                page: int = 0, parent_id: int = 0, x: float = 0, y: float = 0) -> dict:
+                page: int = 0, parent_id: int = 0, x: float = 0, y: float = 0,
+                note: str = "", is_group: int = 0) -> dict:
     with _conn() as c:
         cur = c.execute(
-            "INSERT INTO kg_nodes(course_id, label, material_id, page, parent_id, x, y, created_at)"
-            " VALUES(?,?,?,?,?,?,?,?)",
+            "INSERT INTO kg_nodes(course_id, label, material_id, page, parent_id, x, y,"
+            " note, is_group, created_at) VALUES(?,?,?,?,?,?,?,?,?,?)",
             (course_id, str(label)[:80], material_id or "", int(page or 0),
-             int(parent_id or 0), float(x or 0), float(y or 0), now()),
+             int(parent_id or 0), float(x or 0), float(y or 0), str(note)[:400],
+             1 if is_group else 0, now()),
         )
         return {"id": cur.lastrowid, "label": str(label)[:80], "material_id": material_id or "",
                 "page": int(page or 0), "parent_id": int(parent_id or 0),
-                "x": float(x or 0), "y": float(y or 0)}
+                "x": float(x or 0), "y": float(y or 0), "note": str(note)[:400],
+                "is_group": 1 if is_group else 0}
 
 
 def kg_update_node(nid: int, **fields) -> bool:
@@ -1446,6 +1460,46 @@ def kg_add_many(course_id: str, nodes: list) -> list:
             else:
                 out[i]["parent_id"] = 0
     return out
+
+
+def kg_replace(course_id: str, nodes: list, edges: list) -> dict:
+    """整张图替换（从速查表重建时用）。
+
+    nodes 里的 `parent` 用列表下标；edges 里的 `from` / `to` 也用下标。
+    主题簇的归属只落 parent_id，不额外生成「属于」连线 —— 前端按分区画，
+    再给每个点拉一条线到簇标题就是一团毛线。
+    """
+    with _conn() as c:
+        c.execute("DELETE FROM kg_edges WHERE course_id=?", (course_id,))
+        c.execute("DELETE FROM kg_nodes WHERE course_id=?", (course_id,))
+        idmap = []
+        for n in nodes:
+            cur = c.execute(
+                "INSERT INTO kg_nodes(course_id, label, material_id, page, parent_id, x, y,"
+                " note, is_group, created_at) VALUES(?,?,?,?,?,?,?,?,?,?)",
+                (course_id, str(n.get("label") or "")[:80], n.get("material_id") or "",
+                 0, 0, float(n.get("x") or 0), float(n.get("y") or 0),
+                 str(n.get("note") or "")[:400], 1 if n.get("is_group") else 0, now()),
+            )
+            idmap.append(cur.lastrowid)
+        for i, n in enumerate(nodes):
+            p = n.get("parent", -1)
+            if isinstance(p, int) and 0 <= p < len(idmap) and p != i:
+                c.execute("UPDATE kg_nodes SET parent_id=? WHERE id=?", (idmap[p], idmap[i]))
+        n_edges = 0
+        for e in edges:
+            try:
+                a, b = int(e.get("from")), int(e.get("to"))
+            except (TypeError, ValueError):
+                continue
+            if not (0 <= a < len(idmap) and 0 <= b < len(idmap)) or a == b:
+                continue
+            kind = e.get("kind") if e.get("kind") in EDGE_KINDS else "depends"
+            c.execute(
+                "INSERT INTO kg_edges(course_id, from_id, to_id, kind, created_at)"
+                " VALUES(?,?,?,?,?)", (course_id, idmap[a], idmap[b], kind, now()))
+            n_edges += 1
+    return {"nodes": len(idmap), "edges": n_edges}
 
 
 # ---------- 速查表 ----------

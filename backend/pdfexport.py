@@ -19,6 +19,8 @@ import fitz
 PAGE_W, PAGE_H = 595.0, 842.0          # A4
 MARGIN = 44.0
 CONTENT_W = PAGE_W - MARGIN * 2
+GUTTER = 20.0                          # 双栏之间的空隙
+COLS = 2                               # 速查表是全课程几百条，单栏排出来 50 页没法用
 
 FONT_CANDIDATES = (
     "/System/Library/Fonts/Hiragino Sans GB.ttc",
@@ -84,13 +86,20 @@ def _wrap(text: str, size: float, width: float) -> list:
 
 
 class _Cursor:
-    """逐行落笔的游标，空间不够就换页。"""
+    """逐行落笔的游标：走完一栏换下一栏，走完最后一栏才换页。
+
+    双栏是这个类存在的理由：同样的字号，页数直接砍一半 —— 速查表是拿来
+    考前扫的，五十页和一叠草稿纸没区别。
+    """
 
     def __init__(self, doc):
         self.doc = doc
         self.font, self.font_file = _get_font()
         self.page = None
+        self.col = 0
+        self.x = MARGIN
         self.y = 0.0
+        self.col_w = (CONTENT_W - GUTTER * (COLS - 1)) / COLS
         self.new_page()
 
     def new_page(self):
@@ -103,32 +112,42 @@ class _Cursor:
             self.fname = "F1"
         else:
             self.fname = _FALLBACK_NAME
+        self.col = 0
+        self.x = MARGIN
         self.y = MARGIN
+
+    def next_col(self):
+        if self.col + 1 < COLS:
+            self.col += 1
+            self.x = MARGIN + self.col * (self.col_w + GUTTER)
+            self.y = MARGIN
+        else:
+            self.new_page()
 
     def need(self, h: float):
         if self.y + h > PAGE_H - MARGIN:
-            self.new_page()
+            self.next_col()
 
     def text(self, s: str, size: float = 9.0, indent: float = 0.0,
              color=(0, 0, 0), gap_after: float = 1.5):
-        lines = _wrap(s, size, CONTENT_W - indent)
-        line_h = size * 1.5
+        lines = _wrap(s, size, self.col_w - indent)
+        line_h = size * 1.45
         for ln in lines:
             self.need(line_h)
-            if ln:
-                self.page.insert_text((MARGIN + indent, self.y + size), ln,
-                                      fontname=self.fname, fontsize=size, color=color)
+            self.page.insert_text((self.x + indent, self.y + size),
+                                  ln, fontname=self.fname, fontsize=size, color=color)
             self.y += line_h
         self.y += gap_after
 
     def bar(self, label: str):
-        self.need(28)
-        h = 20
-        self.page.draw_rect(fitz.Rect(MARGIN, self.y, MARGIN + CONTENT_W, self.y + h),
+        self.need(30)
+        h = 19
+        self.page.draw_rect(fitz.Rect(self.x, self.y, self.x + self.col_w, self.y + h),
                             color=None, fill=(0.93, 0.94, 0.96), width=0)
-        self.page.insert_text((MARGIN + 9, self.y + 13.6), label,
-                              fontname=self.fname, fontsize=10.5, color=(0.12, 0.13, 0.15))
-        self.y += h + 8
+        self.page.insert_text((self.x + 8, self.y + 13),
+                              label, fontname=self.fname, fontsize=10.2,
+                              color=(0.12, 0.13, 0.15))
+        self.y += h + 6
 
 
 def build_cheat_pdf(course_code: str, course_name: str, items: list) -> bytes:
@@ -170,14 +189,14 @@ def build_cheat_pdf(course_code: str, course_name: str, items: list) -> bytes:
                 ref = f"{name} p.{it['page']}" if name else f"p.{it['page']}"
 
             if title:
-                cur.text(f"{i}. {title}", size=10, color=(0.10, 0.11, 0.13), gap_after=0.8)
+                cur.text(f"{i}. {title}", size=9.4, color=(0.10, 0.11, 0.13), gap_after=0.4)
             if body:
-                cur.text(body, size=8.8 if sec == "code" else 9, indent=8,
-                         color=(0.18, 0.19, 0.22), gap_after=0.8)
+                cur.text(body, size=8.2 if sec == "code" else 8.5, indent=6,
+                         color=(0.18, 0.19, 0.22), gap_after=0.3)
             if ref:
-                cur.text(ref, size=7.4, indent=8, color=(0.55, 0.57, 0.6), gap_after=5.0)
+                cur.text(ref, size=6.9, indent=6, color=(0.55, 0.57, 0.6), gap_after=3.2)
             else:
-                cur.y += 4
+                cur.y += 2.6
 
     if not wrote_any:
         cur.text("（还没有内容）", size=10, color=(0.55, 0.57, 0.6))

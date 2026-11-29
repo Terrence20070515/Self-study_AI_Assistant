@@ -1307,6 +1307,18 @@ button.wb-pick:disabled { cursor: default; opacity: .75; }
 .kg-node.sel .kg-node-box { stroke: var(--accent); stroke-width: 2.2; fill: var(--accent-weak); }
 .kg-node.linking .kg-node-box { stroke: var(--warn-fg); stroke-width: 2.2; stroke-dasharray: 5 3; }
 .kg-node text { user-select: none; }
+/* 搜索：命中的抬起来，其余压到快看不见 —— 几百个点里找一个词，靠这个 */
+.kg-node.dim, .kg-group.dim { opacity: .18; }
+.kg-node.hit .kg-node-box { stroke: var(--accent); stroke-width: 2; fill: var(--accent-weak); }
+
+/* 主题分区底板：只给一点底色和圆角，不抢节点的戏 */
+.kg-region { fill: rgba(74, 127, 214, .045); stroke: rgba(74, 127, 214, .16); stroke-width: 1; }
+.kg-group { pointer-events: none; }
+.kg-group-box { fill: var(--surface); stroke: rgba(74, 127, 214, .35); stroke-width: 1.2; }
+.kg-group-label {
+  font-size: 12.5px; font-weight: 600; fill: var(--text-2);
+  letter-spacing: .3px; user-select: none;
+}
 
 .kg-label {
   width: 100%; height: 100%;
@@ -1323,15 +1335,44 @@ button.wb-pick:disabled { cursor: default; opacity: .75; }
 }
 .kg-page-badge { font-size: 9.5px; fill: var(--text-2); }
 
-.kg-edge-line { fill: none; stroke: var(--border); stroke-width: 1.6; }
+/* 线色由 JS 按关系类型写进 style —— 这里只管虚线节奏和透明度，
+   不要再往 .kg-edge-line 上写 stroke，会把按类型区分颜色的效果压掉 */
+.kg-edge-line { fill: none; stroke-width: 1.5; opacity: .78; }
 .kg-edge-hit { fill: none; stroke: transparent; stroke-width: 14; cursor: pointer; }
-.kg-edge-hit:hover + .kg-edge-line { stroke: var(--danger); }
-.kg-edge-depends .kg-edge-line { stroke: var(--accent); stroke-dasharray: 6 4; }
-.kg-edge-contrast .kg-edge-line { stroke: var(--warn-fg); stroke-dasharray: 2 4; }
+.kg-edge-hit:hover + .kg-edge-line { opacity: 1; stroke-width: 2.4; }
+.kg-edge-belongs .kg-edge-line { stroke-dasharray: 2 3; opacity: .45; }
+.kg-edge-contrast .kg-edge-line { stroke-dasharray: 4 3; }
+.kg-edge-prereq .kg-edge-line { stroke-dasharray: 7 4; }
+/* 跨主题的连接淡一些：先看清每个主题内部，再顺着线跳出去 */
+.kg-edge-cross .kg-edge-line { opacity: .28; stroke-width: 1.2; }
+.kg-edge-cross:hover .kg-edge-line { opacity: .9; stroke-width: 2.2; }
 .kg-edge-label {
-  font-size: 9.5px; fill: var(--text-2); text-anchor: middle;
+  font-size: 9.5px; text-anchor: middle;
   paint-order: stroke; stroke: var(--bg); stroke-width: 3px;
+  opacity: 0;
 }
+
+/* 一百多条线时，标签全开会糊成一片：悬停某条才显示它自己的 */
+.kg-edge:hover .kg-edge-label { opacity: 1; }
+.kg-edge-label { transition: opacity .12s ease; }
+
+/* 知识图工具条里的搜索 / 缩放 */
+.kg-search, .cheat-search {
+  width: 150px; padding: 5px 8px; font-size: 12px;
+  border: 1px solid var(--border); border-radius: 6px;
+  background: var(--bg); color: var(--text); outline: none;
+}
+.kg-search:focus, .cheat-search:focus { border-color: var(--accent); }
+.kg-zoom { display: inline-flex; align-items: center; gap: 4px; }
+.kg-zoom span {
+  min-width: 40px; text-align: center; font-size: 11.5px; color: var(--text-2);
+  cursor: pointer; user-select: none;
+}
+.kg-sel-note {
+  flex: 1; min-width: 0; font-size: 11.5px; color: var(--text-2);
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.cheat-job { font-size: 12px; color: var(--accent); }
 
 .kg-draft-card { width: 560px; max-width: 86vw; }
 .kg-mat-list {
@@ -1347,11 +1388,6 @@ button.wb-pick:disabled { cursor: default; opacity: .75; }
 .kg-mat-row span {
   flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
 }
-
-/* 「属于」是层级默认关系，满屏都写这两个字只是噪音：悬停时才显示 */
-.kg-edge-belongs .kg-edge-label { opacity: 0; }
-.kg-edge:hover .kg-edge-label { opacity: 1; }
-.kg-edge-label { transition: opacity .12s ease; }
 
 /* ===== 速查表 ===== */
 .cheat-body { display: flex; flex-direction: column; gap: 18px; }
@@ -1657,3 +1693,10 @@ button.wb-pick:disabled { cursor: default; opacity: .75; }
 
 /* 放大后画布比容器宽：靠左，否则左侧溢出滚不到，横向锚点会漂 */
 .imm-left.is-wide { align-items: flex-start; }
+
+/* 远看（<60%）：只留分区和方块，标签让位给结构 */
+svg.kg-far .kg-label,
+svg.kg-far .kg-page-badge { opacity: 0; }
+svg.kg-far .kg-node-box { fill: rgba(74, 127, 214, .18); stroke: rgba(74, 127, 214, .45); }
+svg.kg-far .kg-group-box { fill: transparent; stroke: rgba(74, 127, 214, .55); }
+svg.kg-far .kg-edge-line { opacity: .16; }
