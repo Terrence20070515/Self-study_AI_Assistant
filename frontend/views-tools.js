@@ -402,7 +402,8 @@ const imm = { mid: null, courseId: null, doc: null, page: 1, total: 0,
               notes: {}, status: null, poll: null, editing: false,
               lang: "zh", scale: 1, fitWidth: true,
               zoomAnchor: null,      // 缩放时「指针下的那个点」，渲染完用它校正滚动
-              renderScale: 0,        // 画布上「当前这张图」对应的 scale
+              renderScale: 0,        // 画布上「当前这张图」对应的显示 scale
+              bitmapScale: 0,        // 位图实际渲染到的比例（比显示高，留给下一次放大）
               renderTask: null };    // 正在跑的 pdf.js 渲染，新的一轮要把它取消
 
 async function openImmersive(m, startPage = 0) {   // startPage=0 表示接着上次读
@@ -626,6 +627,28 @@ function renderNote(text) {
 }
 
 let immRendering = false;
+// 位图比显示多画 60% 的像素，放大时可以直接复用，不必重画。
+// 单纯调大这个值会让位图内存按平方涨，所以还要配合下面的像素上限。
+const IMM_SS = 1.6;
+const IMM_MAX_PX = 4200;      // 位图任一边超过这个像素数就不再超采样
+/* 位图分辨率够用时，只改显示尺寸（不重画）：缩放变成纯 CSS 操作 */
+async function immRelayout(scale) {
+  const page = await imm.doc.getPage(imm.page);
+  const vp = page.getViewport({ scale });
+  const canvas = $("#imm-canvas");
+  const wrap = canvas.closest(".imm-left");
+  wrap.classList.toggle("is-wide", vp.width > wrap.clientWidth - 32);
+  canvas.style.width = vp.width + "px";
+  canvas.style.height = vp.height + "px";
+  imm.renderScale = scale;
+  inkAfterRender();
+  // 文本层要按新尺寸重建，但可以让画布先动
+  setTimeout(() => renderTextLayer(page, vp), 0);
+  immSettleZoom();
+  const pct = $("#imm-zoom-pct");
+  if (pct) pct.textContent = Math.round(scale * 100) + "%";
+}
+
 async function renderImmPage() {
   if (!imm.doc) return;
   // 正在渲染时又缩放：不能直接丢掉这次请求，否则锚点会一直悬着，
@@ -634,6 +657,16 @@ async function renderImmPage() {
     clearTimeout(immZoomTimer);
     immZoomTimer = setTimeout(renderImmPage, 80);
     return;
+  }
+  // 位图余量够（不超过 1.4 倍上限，也没缩过头）就只改显示尺寸 —— 一次渲染都不做
+  if (imm.zoomAnchor && imm.bitmapScale > 0) {
+    const lo = imm.bitmapScale / (IMM_SS * IMM_SS);
+    if (imm.scale <= imm.bitmapScale + 1e-6 && imm.scale >= lo) {
+      immRendering = true;
+      try { await immRelayout(Math.max(0.2, Math.min(imm.scale, 6))); }
+      finally { immRendering = false; }
+      return;
+    }
   }
   immRendering = true;
   const zoomOnly = !!imm.zoomAnchor;      // 纯缩放：不必重建注释面板 / 目录 / 进度
@@ -647,14 +680,24 @@ async function renderImmPage() {
     }
     const scale = Math.max(0.2, Math.min(imm.scale, 6));
     const viewport = page.getViewport({ scale });
+    // retina 屏必须按 devicePixelRatio 放大 canvas 内部尺寸，否则浏览器把低分辨率画布拉伸 → 模糊
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    // 位图按 1.6 倍分辨率渲染：显示尺寸不变（CSS 宽高按 scale），
+    // 多出来的像素让「下一次放大」在 1.6 倍以内可以直接复用，不用重画。
+    // 这是「每次放大都要重渲染」的根治办法 —— 光靠防抖只能减少次数，不能消除。
+    let bmpScale = Math.min(scale * IMM_SS, 8);
+    const bmpVp = page.getViewport({ scale: bmpScale });
+    // 上限：4 倍缩放时位图能到一万多像素宽，几百 MB 直接卡死
+    if (bmpVp.width * dpr > IMM_MAX_PX) {
+      bmpScale = Math.max(scale, (IMM_MAX_PX / dpr) / base.width);
+    }
+    const bmpVp2 = page.getViewport({ scale: bmpScale });
     const canvas = $("#imm-canvas");
     // 画布比容器宽时不能再用 flex 居中：居中会让左侧溢出到「滚不到」的负区域，
     // 横向锚点就守不住（实测差 25px）。宽了就靠左，滚动范围才是完整的。
     wrap.classList.toggle("is-wide", viewport.width > wrap.clientWidth - 32);
-    // retina 屏必须按 devicePixelRatio 放大 canvas 内部尺寸，否则浏览器把低分辨率画布拉伸 → 模糊
-    const dpr = Math.min(window.devicePixelRatio || 1, 2);
-    canvas.width = Math.round(viewport.width * dpr);
-    canvas.height = Math.round(viewport.height * dpr);
+    const pxW = Math.round(bmpVp2.width * dpr);
+    const pxH = Math.round(bmpVp2.height * dpr);
     canvas.style.width = viewport.width + "px";
     canvas.style.height = viewport.height + "px";
 
@@ -663,16 +706,26 @@ async function renderImmPage() {
     const hit = immPrefetch && immPrefetch.page === imm.page
       && immPrefetch.dpr === dpr
       && Math.abs(immPrefetch.scale - scale) < 0.005
-      && immPrefetch.canvas.width === canvas.width
-      && immPrefetch.canvas.height === canvas.height;
+      && immPrefetch.canvas.width === pxW
+      && immPrefetch.canvas.height === pxH;
+    const swap = (src) => {
+      // 先改尺寸（会清空画布）紧接着贴图，两个动作在同一个任务里完成，
+      // 浏览器不会把「空白」那一帧画出来 —— 这就是之前缩放时闪一下的来源。
+      canvas.width = pxW;
+      canvas.height = pxH;
+      canvas.getContext("2d").drawImage(src, 0, 0);
+    };
     if (hit) {
-      canvas.getContext("2d").drawImage(immPrefetch.canvas, 0, 0);
+      swap(immPrefetch.canvas);
       immPrefetch = null;
     } else {
-      // 缩放时上一轮往往还没画完 —— 不取消就会排队，越捏越慢
+      // 渲染到离屏画布：这段时间屏幕上一直是旧图（带 CSS 预览），不会变白
+      const off = document.createElement("canvas");
+      off.width = pxW;
+      off.height = pxH;
       if (imm.renderTask) { try { imm.renderTask.cancel(); } catch (_) {} }
       const task = page.render({
-        canvasContext: canvas.getContext("2d"), viewport,
+        canvasContext: off.getContext("2d"), viewport: bmpVp2,
         transform: [dpr, 0, 0, dpr, 0, 0],
       });
       imm.renderTask = task;
@@ -684,8 +737,10 @@ async function renderImmPage() {
       } finally {
         if (imm.renderTask === task) imm.renderTask = null;
       }
+      swap(off);
     }
-    imm.renderScale = scale;             // 这张图对应的比例，CSS 预览以它为基准
+    imm.renderScale = scale;             // 这张图「显示」用的比例，CSS 预览以它为基准
+    imm.bitmapScale = bmpScale;          // 位图分辨率，决定下一次放大要不要重画
     $("#imm-page-input").value = imm.page;
     inkAfterRender();                    // 尺寸变了，标注层跟着对齐重绘
     if (zoomOnly) {
@@ -702,7 +757,7 @@ async function renderImmPage() {
     immSettleZoom();                     // 缩放锚点在这里补正（必须在画布尺寸定下来之后）
     const pct = $("#imm-zoom-pct");
     if (pct) pct.textContent = Math.round(scale * 100) + "%";
-    scheduleImmPrefetch(scale, dpr);
+    scheduleImmPrefetch(bmpScale, dpr);
   } finally { immRendering = false; }
 }
 
@@ -768,6 +823,9 @@ function immApplyZoom(factor, clientX = null, clientY = null) {
   };
   imm.fitWidth = false;
   imm.scale = next;
+  // 百分比立即跟上：等渲染完才变的话，连点时数字会「滞后半秒」
+  const pctEl = $("#imm-zoom-pct");
+  if (pctEl) pctEl.textContent = Math.round(next * 100) + "%";
 
   // 手势期间**只做 CSS 缩放**：以「已经画出来的那张图」为基准算比例，
   // 所以连续捏合会平滑累积，不会因为中间重渲染而一顿一顿。
@@ -779,9 +837,10 @@ function immApplyZoom(factor, clientX = null, clientY = null) {
       `${(imm.zoomAnchor.nx * 100).toFixed(2)}% ${(imm.zoomAnchor.ny * 100).toFixed(2)}%`;
     stage.style.transform = `scale(${(next / imm.renderScale).toFixed(4)})`;
   }
-  // 停手 220ms 再真渲染：捏合事件帧帧都来，每来一次就重画才是最卡的根源
+  // 停手 420ms 再真渲染。之前 220ms 太短：人手连点 ＋ 的间隔常是 250~300ms，
+  // 每次点击都被判成「手势结束」，于是点几下就重画几次（用户：每次放大都渲染一遍）。
   clearTimeout(immZoomTimer);
-  immZoomTimer = setTimeout(() => { renderImmPage(); }, 220);
+  immZoomTimer = setTimeout(() => { renderImmPage(); }, 420);
 }
 
 /* 渲染完收尾：撤掉临时缩放，把锚点补回原来的屏幕位置 */
