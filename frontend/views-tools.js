@@ -412,7 +412,10 @@ async function openImmersive(m, startPage = 0) {   // startPage=0 表示接着�
                        total: 0, notes: {}, status: null, editing: false,
                        lang: immLangPref(),
                        scale: 1, fitWidth: true,      // 每份资料默认「适应宽度」
-                       zoomAnchor: null, renderScale: 0, renderTask: null });
+                       zoomAnchor: null, renderScale: 0, bitmapScale: 0, renderTask: null });
+  // 上一份可能是缩放到一半关掉的：残留的预览变换会让新文件以旧比例显示一瞬
+  const st0 = $("#imm-canvas") && $("#imm-canvas").closest(".ink-stage");
+  if (st0) { st0.style.transform = ""; st0.style.willChange = ""; }
   $("#imm-title").textContent = m.orig_name;
   $("#imm-progress").textContent = "";
   // 「回到对话」只在本次是从问答引用跳过来时出现。
@@ -693,13 +696,24 @@ async function renderImmPage() {
     }
     const bmpVp2 = page.getViewport({ scale: bmpScale });
     const canvas = $("#imm-canvas");
-    // 画布比容器宽时不能再用 flex 居中：居中会让左侧溢出到「滚不到」的负区域，
-    // 横向锚点就守不住（实测差 25px）。宽了就靠左，滚动范围才是完整的。
-    wrap.classList.toggle("is-wide", viewport.width > wrap.clientWidth - 32);
     const pxW = Math.round(bmpVp2.width * dpr);
     const pxH = Math.round(bmpVp2.height * dpr);
-    canvas.style.width = viewport.width + "px";
-    canvas.style.height = viewport.height + "px";
+    // 画布的 CSS 尺寸**必须**等位图就绪再改。渲染期间屏幕上靠 immApplyZoom
+    // 留下的 CSS 预览（transform）撑着；如果提前把尺寸改成新的大尺寸，预览比例
+    // 会在新尺寸上被再乘一次 —— 画面先「放大过头」，渲完再啪地缩回正确大小，
+    // 这就是放大很多时「闪一下」的真正来源（缩越多，过头越狠）。
+    const swap = (src) => {
+      // 改内部尺寸会清空画布，紧接着贴图，两个动作在同一个任务里完成，
+      // 浏览器不会把「空白」那一帧画出来。
+      canvas.width = pxW;
+      canvas.height = pxH;
+      canvas.getContext("2d").drawImage(src, 0, 0);
+      // 画布比容器宽时不能再用 flex 居中：居中会让左侧溢出到「滚不到」的负区域，
+      // 横向锚点就守不住（实测差 25px）。宽了就靠左，滚动范围才是完整的。
+      wrap.classList.toggle("is-wide", viewport.width > wrap.clientWidth - 32);
+      canvas.style.width = viewport.width + "px";
+      canvas.style.height = viewport.height + "px";
+    };
 
     // 预取的下一页能直接用就贴上去：省掉一次 pdf.js 渲染（大页能省一两百毫秒）。
     // 尺寸/缩放/dpr 任何一项不符就不用 —— 贴错会得到一张糊图或错位的图。
@@ -708,13 +722,6 @@ async function renderImmPage() {
       && Math.abs(immPrefetch.scale - scale) < 0.005
       && immPrefetch.canvas.width === pxW
       && immPrefetch.canvas.height === pxH;
-    const swap = (src) => {
-      // 先改尺寸（会清空画布）紧接着贴图，两个动作在同一个任务里完成，
-      // 浏览器不会把「空白」那一帧画出来 —— 这就是之前缩放时闪一下的来源。
-      canvas.width = pxW;
-      canvas.height = pxH;
-      canvas.getContext("2d").drawImage(src, 0, 0);
-    };
     if (hit) {
       swap(immPrefetch.canvas);
       immPrefetch = null;
@@ -754,7 +761,13 @@ async function renderImmPage() {
       saveProgress(imm.mid, imm.page);    // 进度统一存服务端，主页「继续上次」读它
       renderImmNote();                    // 注释面板和缩放无关，翻页才重建
     }
-    immSettleZoom();                     // 缩放锚点在这里补正（必须在画布尺寸定下来之后）
+    // 渲染期间用户又缩放了：这张图不是最终尺寸。保留预览（比例相对新的 renderScale
+    // 重算），交给下一次渲染收尾 —— 否则这里会先啪地回到中间尺寸，再跳到目标尺寸。
+    if (imm.zoomAnchor && Math.abs(imm.scale - scale) > 0.002) {
+      immApplyPreview();
+    } else {
+      immSettleZoom();                   // 缩放锚点在这里补正（必须在画布尺寸定下来之后）
+    }
     const pct = $("#imm-zoom-pct");
     if (pct) pct.textContent = Math.round(scale * 100) + "%";
     scheduleImmPrefetch(bmpScale, dpr);
@@ -799,6 +812,27 @@ async function immPrefetchPage(pageNo, scale, dpr) {
 // ---------- 沉浸模式缩放：触控板捏合 / ±按钮 / 适应宽度 ----------
 let immZoomTimer = null;
 
+/* 把手势预览钉到「当前这张已经画出来的位图」上。
+   显示尺寸 = 位图 CSS 尺寸 × 这个比例，所以基准必须是 imm.renderScale ——
+   换了新位图（renderScale 变了）就得重算一次，否则比例会多乘一层。 */
+function immApplyPreview() {
+  const cv = $("#imm-canvas");
+  if (!cv) return false;
+  const stage = cv.closest(".ink-stage") || cv.parentElement;
+  const a = imm.zoomAnchor;
+  if (!stage || !a || !imm.renderScale) return false;
+  const f = imm.scale / imm.renderScale;
+  // 让合成层保留旧纹理直接缩放，别每一帧重新栅格化（WKWebView 上会闪白）
+  stage.style.willChange = Math.abs(f - 1) < 0.002 ? "" : "transform";
+  if (Math.abs(f - 1) < 0.002) { stage.style.transform = ""; return false; }
+  // 归一化坐标对 transform 是不变的（绕原点等比缩放，点在元素内的比例不变），
+  // 所以可以直接用画布内的相对位置当 transform-origin。
+  stage.style.transformOrigin =
+    `${(a.nx * 100).toFixed(2)}% ${(a.ny * 100).toFixed(2)}%`;
+  stage.style.transform = `scale(${f.toFixed(4)})`;
+  return true;
+}
+
 /* 以某个屏幕点为锚缩放。
    不做锚点的话，缩放永远是「左上角不动」，看某处细节得反复拖滚动条 ——
    这就是之前「没法根据聚焦处放大缩小」的原因。 */
@@ -829,14 +863,7 @@ function immApplyZoom(factor, clientX = null, clientY = null) {
 
   // 手势期间**只做 CSS 缩放**：以「已经画出来的那张图」为基准算比例，
   // 所以连续捏合会平滑累积，不会因为中间重渲染而一顿一顿。
-  // 归一化坐标对 transform 是不变的（绕原点等比缩放，点在元素内的比例不变），
-  // 所以直接用当前（含 transform）的 rect 算比例是安全的。
-  const stage = cv.closest(".ink-stage") || cv.parentElement;
-  if (stage && imm.renderScale > 0) {
-    stage.style.transformOrigin =
-      `${(imm.zoomAnchor.nx * 100).toFixed(2)}% ${(imm.zoomAnchor.ny * 100).toFixed(2)}%`;
-    stage.style.transform = `scale(${(next / imm.renderScale).toFixed(4)})`;
-  }
+  immApplyPreview();
   // 停手 420ms 再真渲染。之前 220ms 太短：人手连点 ＋ 的间隔常是 250~300ms，
   // 每次点击都被判成「手势结束」，于是点几下就重画几次（用户：每次放大都渲染一遍）。
   clearTimeout(immZoomTimer);
@@ -848,7 +875,7 @@ function immSettleZoom() {
   const cv = $("#imm-canvas");
   if (!cv) return;
   const stage = cv.closest(".ink-stage") || cv.parentElement;
-  if (stage) stage.style.transform = "";
+  if (stage) { stage.style.transform = ""; stage.style.willChange = ""; }
   const a = imm.zoomAnchor;
   if (!a) return;
   imm.zoomAnchor = null;
@@ -862,7 +889,7 @@ function immFitWidth() {
   imm.zoomAnchor = null;
   const cv = $("#imm-canvas");
   const stage = cv && (cv.closest(".ink-stage") || cv.parentElement);
-  if (stage) stage.style.transform = "";
+  if (stage) { stage.style.transform = ""; stage.style.willChange = ""; }
   imm.fitWidth = true;
   clearTimeout(immZoomTimer);
   immZoomTimer = setTimeout(() => { renderImmPage(); }, 30);
@@ -884,7 +911,7 @@ async function immGo(p) {
   if (!imm.doc) return;
   imm.zoomAnchor = null;                    // 翻页优先，未完成的缩放不再补锚点
   const st = $("#imm-canvas") && $("#imm-canvas").closest(".ink-stage");
-  if (st) st.style.transform = "";
+  if (st) { st.style.transform = ""; st.style.willChange = ""; }
   imm.page = Math.min(Math.max(1, p), imm.total);
   $("#imm-note").innerHTML = `<span class="muted">加载中…</span>`;
   await renderImmPage();
