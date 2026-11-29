@@ -401,14 +401,17 @@ function immLangPref() {
 const imm = { mid: null, courseId: null, doc: null, page: 1, total: 0,
               notes: {}, status: null, poll: null, editing: false,
               lang: "zh", scale: 1, fitWidth: true,
-              zoomAnchor: null };   // 缩放时「指针下的那个点」，渲染完用它校正滚动
+              zoomAnchor: null,      // 缩放时「指针下的那个点」，渲染完用它校正滚动
+              renderScale: 0,        // 画布上「当前这张图」对应的 scale
+              renderTask: null };    // 正在跑的 pdf.js 渲染，新的一轮要把它取消
 
 async function openImmersive(m, startPage = 0) {   // startPage=0 表示接着上次读
   clearTimeout(immPrefetchTimer); immPrefetch = null;   // 别把上一份的位图贴到这一份上
   Object.assign(imm, { mid: m.id, courseId: m.course_id, doc: null, page: startPage,
                        total: 0, notes: {}, status: null, editing: false,
                        lang: immLangPref(),
-                       scale: 1, fitWidth: true });   // 每份资料默认「适应宽度」
+                       scale: 1, fitWidth: true,      // 每份资料默认「适应宽度」
+                       zoomAnchor: null, renderScale: 0, renderTask: null });
   $("#imm-title").textContent = m.orig_name;
   $("#imm-progress").textContent = "";
   // 「回到对话」只在本次是从问答引用跳过来时出现。
@@ -633,6 +636,7 @@ async function renderImmPage() {
     return;
   }
   immRendering = true;
+  const zoomOnly = !!imm.zoomAnchor;      // 纯缩放：不必重建注释面板 / 目录 / 进度
   try {
     const page = await imm.doc.getPage(imm.page);
     const wrap = $("#imm-canvas").closest(".imm-left");
@@ -665,14 +669,36 @@ async function renderImmPage() {
       canvas.getContext("2d").drawImage(immPrefetch.canvas, 0, 0);
       immPrefetch = null;
     } else {
-      await page.render({ canvasContext: canvas.getContext("2d"), viewport, transform: [dpr, 0, 0, dpr, 0, 0] }).promise;
+      // 缩放时上一轮往往还没画完 —— 不取消就会排队，越捏越慢
+      if (imm.renderTask) { try { imm.renderTask.cancel(); } catch (_) {} }
+      const task = page.render({
+        canvasContext: canvas.getContext("2d"), viewport,
+        transform: [dpr, 0, 0, dpr, 0, 0],
+      });
+      imm.renderTask = task;
+      try {
+        await task.promise;
+      } catch (err) {
+        if (err && err.name === "RenderingCancelledException") return;  // 新一轮接手
+        throw err;
+      } finally {
+        if (imm.renderTask === task) imm.renderTask = null;
+      }
     }
+    imm.renderScale = scale;             // 这张图对应的比例，CSS 预览以它为基准
     $("#imm-page-input").value = imm.page;
     inkAfterRender();                    // 尺寸变了，标注层跟着对齐重绘
-    renderTextLayer(page, viewport);     // 文本层：让位图上的文字可选中复制
-    markOutline($("#imm-toc-list"), imm.page);   // 目录高亮跟着翻页走
-    saveProgress(imm.mid, imm.page);      // 进度统一存服务端，主页「继续上次」读它
-    renderImmNote();
+    if (zoomOnly) {
+      // 文本层是几百个绝对定位的 span，重建一次不便宜，但只影响「选中文字」。
+      // 让画布先出图，下一帧再补文本层，眼睛看到的就是立即变清晰。
+      const pg = page, vp = viewport;
+      setTimeout(() => renderTextLayer(pg, vp), 0);
+    } else {
+      renderTextLayer(page, viewport);   // 文本层：让位图上的文字可选中复制
+      markOutline($("#imm-toc-list"), imm.page);   // 目录高亮跟着翻页走
+      saveProgress(imm.mid, imm.page);    // 进度统一存服务端，主页「继续上次」读它
+      renderImmNote();                    // 注释面板和缩放无关，翻页才重建
+    }
     immSettleZoom();                     // 缩放锚点在这里补正（必须在画布尺寸定下来之后）
     const pct = $("#imm-zoom-pct");
     if (pct) pct.textContent = Math.round(scale * 100) + "%";
@@ -690,6 +716,9 @@ function scheduleImmPrefetch(scale, dpr) {
   clearTimeout(immPrefetchTimer);
   const next = imm.page + 1;
   if (!imm.doc || next > (imm.total || 0)) return;
+  // 放大到 2.2 倍以上就别预取了：一页位图几千万像素，渲一张要小半秒，
+  // 会在刚缩放完的瞬间拖出一次卡顿，而收益（下一页快一点）在这个尺度下也不明显。
+  if (scale > 2.2) { immPrefetch = null; return; }
   immPrefetchTimer = setTimeout(() => {
     if (!imm.doc || imm.page + 1 !== next) return;    // 期间翻过页了，别追了
     immPrefetchPage(next, scale, dpr);
@@ -740,16 +769,19 @@ function immApplyZoom(factor, clientX = null, clientY = null) {
   imm.fitWidth = false;
   imm.scale = next;
 
-  // 即时反馈：整块 stage 一起缩（画布 / 标注 / 文本层同属一个容器，不会错位），
-  // 真渲染完成后由 immSettleZoom 撤掉并校正滚动位置
+  // 手势期间**只做 CSS 缩放**：以「已经画出来的那张图」为基准算比例，
+  // 所以连续捏合会平滑累积，不会因为中间重渲染而一顿一顿。
+  // 归一化坐标对 transform 是不变的（绕原点等比缩放，点在元素内的比例不变），
+  // 所以直接用当前（含 transform）的 rect 算比例是安全的。
   const stage = cv.closest(".ink-stage") || cv.parentElement;
-  if (stage) {
+  if (stage && imm.renderScale > 0) {
     stage.style.transformOrigin =
       `${(imm.zoomAnchor.nx * 100).toFixed(2)}% ${(imm.zoomAnchor.ny * 100).toFixed(2)}%`;
-    stage.style.transform = `scale(${(next / before).toFixed(4)})`;
+    stage.style.transform = `scale(${(next / imm.renderScale).toFixed(4)})`;
   }
+  // 停手 220ms 再真渲染：捏合事件帧帧都来，每来一次就重画才是最卡的根源
   clearTimeout(immZoomTimer);
-  immZoomTimer = setTimeout(() => { renderImmPage(); }, 90);   // 捏合会连发，防抖
+  immZoomTimer = setTimeout(() => { renderImmPage(); }, 220);
 }
 
 /* 渲染完收尾：撤掉临时缩放，把锚点补回原来的屏幕位置 */
@@ -791,6 +823,9 @@ document.querySelector(".imm-left").addEventListener("wheel", (e) => {
 
 async function immGo(p) {
   if (!imm.doc) return;
+  imm.zoomAnchor = null;                    // 翻页优先，未完成的缩放不再补锚点
+  const st = $("#imm-canvas") && $("#imm-canvas").closest(".ink-stage");
+  if (st) st.style.transform = "";
   imm.page = Math.min(Math.max(1, p), imm.total);
   $("#imm-note").innerHTML = `<span class="muted">加载中…</span>`;
   await renderImmPage();
