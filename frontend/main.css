@@ -1645,3 +1645,15 @@ button.wb-pick:disabled { cursor: default; opacity: .75; }
   border-radius: 0 4px 4px 0;
 }
 .ink-eraser-ghost.hidden { display: none; }
+
+/* 阅读器缩放百分比：放在 － / ＋ 之间，一眼知道现在多大 */
+.imm-zoom-pct {
+  min-width: 40px; text-align: center;
+  font-size: 11px; color: var(--text-2);
+  font-variant-numeric: tabular-nums;
+  letter-spacing: .2px;
+  user-select: none;
+}
+
+/* 放大后画布比容器宽：靠左，否则左侧溢出滚不到，横向锚点会漂 */
+.imm-left.is-wide { align-items: flex-start; }

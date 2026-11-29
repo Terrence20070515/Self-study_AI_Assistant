@@ -400,7 +400,8 @@ function immLangPref() {
 
 const imm = { mid: null, courseId: null, doc: null, page: 1, total: 0,
               notes: {}, status: null, poll: null, editing: false,
-              lang: "zh", scale: 1, fitWidth: true };
+              lang: "zh", scale: 1, fitWidth: true,
+              zoomAnchor: null };   // 缩放时「指针下的那个点」，渲染完用它校正滚动
 
 async function openImmersive(m, startPage = 0) {   // startPage=0 表示接着上次读
   clearTimeout(immPrefetchTimer); immPrefetch = null;   // 别把上一份的位图贴到这一份上
@@ -623,7 +624,14 @@ function renderNote(text) {
 
 let immRendering = false;
 async function renderImmPage() {
-  if (!imm.doc || immRendering) return;
+  if (!imm.doc) return;
+  // 正在渲染时又缩放：不能直接丢掉这次请求，否则锚点会一直悬着，
+  // 等下一次翻页才突然跳一下。排到当前渲染之后再来一次。
+  if (immRendering) {
+    clearTimeout(immZoomTimer);
+    immZoomTimer = setTimeout(renderImmPage, 80);
+    return;
+  }
   immRendering = true;
   try {
     const page = await imm.doc.getPage(imm.page);
@@ -636,6 +644,9 @@ async function renderImmPage() {
     const scale = Math.max(0.2, Math.min(imm.scale, 6));
     const viewport = page.getViewport({ scale });
     const canvas = $("#imm-canvas");
+    // 画布比容器宽时不能再用 flex 居中：居中会让左侧溢出到「滚不到」的负区域，
+    // 横向锚点就守不住（实测差 25px）。宽了就靠左，滚动范围才是完整的。
+    wrap.classList.toggle("is-wide", viewport.width > wrap.clientWidth - 32);
     // retina 屏必须按 devicePixelRatio 放大 canvas 内部尺寸，否则浏览器把低分辨率画布拉伸 → 模糊
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
     canvas.width = Math.round(viewport.width * dpr);
@@ -662,6 +673,9 @@ async function renderImmPage() {
     markOutline($("#imm-toc-list"), imm.page);   // 目录高亮跟着翻页走
     saveProgress(imm.mid, imm.page);      // 进度统一存服务端，主页「继续上次」读它
     renderImmNote();
+    immSettleZoom();                     // 缩放锚点在这里补正（必须在画布尺寸定下来之后）
+    const pct = $("#imm-zoom-pct");
+    if (pct) pct.textContent = Math.round(scale * 100) + "%";
     scheduleImmPrefetch(scale, dpr);
   } finally { immRendering = false; }
 }
@@ -700,26 +714,79 @@ async function immPrefetchPage(pageNo, scale, dpr) {
 
 // ---------- 沉浸模式缩放：触控板捏合 / ±按钮 / 适应宽度 ----------
 let immZoomTimer = null;
-function immApplyZoom(factor) {
+
+/* 以某个屏幕点为锚缩放。
+   不做锚点的话，缩放永远是「左上角不动」，看某处细节得反复拖滚动条 ——
+   这就是之前「没法根据聚焦处放大缩小」的原因。 */
+function immApplyZoom(factor, clientX = null, clientY = null) {
   if (!imm.doc) return;
-  imm.fitWidth = false;                    // 从「适应宽度」切到手动缩放，以当前尺寸为基准
-  imm.scale = Math.max(0.2, Math.min(imm.scale * factor, 6));
+  const cv = $("#imm-canvas");
+  if (!cv) return;
+  const before = imm.scale;
+  const next = Math.max(0.2, Math.min(before * factor, 6));
+  if (Math.abs(next - before) < 0.002) return;
+
+  // 记下指针在「画布内」的相对位置（0~1），渲染完按新尺寸反推该点应在哪
+  const box = document.querySelector(".imm-left");
+  const br = box.getBoundingClientRect();
+  const cx = clientX == null ? br.left + br.width / 2 : clientX;
+  const cy = clientY == null ? br.top + br.height / 2 : clientY;
+  const r = cv.getBoundingClientRect();
+  imm.zoomAnchor = {
+    nx: r.width ? Math.min(1, Math.max(0, (cx - r.left) / r.width)) : 0.5,
+    ny: r.height ? Math.min(1, Math.max(0, (cy - r.top) / r.height)) : 0.5,
+    cx, cy,
+  };
+  imm.fitWidth = false;
+  imm.scale = next;
+
+  // 即时反馈：整块 stage 一起缩（画布 / 标注 / 文本层同属一个容器，不会错位），
+  // 真渲染完成后由 immSettleZoom 撤掉并校正滚动位置
+  const stage = cv.closest(".ink-stage") || cv.parentElement;
+  if (stage) {
+    stage.style.transformOrigin =
+      `${(imm.zoomAnchor.nx * 100).toFixed(2)}% ${(imm.zoomAnchor.ny * 100).toFixed(2)}%`;
+    stage.style.transform = `scale(${(next / before).toFixed(4)})`;
+  }
   clearTimeout(immZoomTimer);
-  immZoomTimer = setTimeout(() => { renderImmPage(); }, 70);   // 防抖：捏合会连续触发
+  immZoomTimer = setTimeout(() => { renderImmPage(); }, 90);   // 捏合会连发，防抖
 }
+
+/* 渲染完收尾：撤掉临时缩放，把锚点补回原来的屏幕位置 */
+function immSettleZoom() {
+  const cv = $("#imm-canvas");
+  if (!cv) return;
+  const stage = cv.closest(".ink-stage") || cv.parentElement;
+  if (stage) stage.style.transform = "";
+  const a = imm.zoomAnchor;
+  if (!a) return;
+  imm.zoomAnchor = null;
+  const box = document.querySelector(".imm-left");
+  const r = cv.getBoundingClientRect();      // 读 rect 会强制布局，拿到的是新尺寸
+  box.scrollLeft += (r.left + a.nx * r.width) - a.cx;
+  box.scrollTop += (r.top + a.ny * r.height) - a.cy;
+}
+
 function immFitWidth() {
+  imm.zoomAnchor = null;
+  const cv = $("#imm-canvas");
+  const stage = cv && (cv.closest(".ink-stage") || cv.parentElement);
+  if (stage) stage.style.transform = "";
   imm.fitWidth = true;
   clearTimeout(immZoomTimer);
   immZoomTimer = setTimeout(() => { renderImmPage(); }, 30);
 }
-$("#imm-zoom-in").onclick = guard("放大", () => immApplyZoom(1.2));
-$("#imm-zoom-out").onclick = guard("缩小", () => immApplyZoom(1 / 1.2));
+$("#imm-zoom-in").onclick = guard("放大", () => immApplyZoom(1.25));
+$("#imm-zoom-out").onclick = guard("缩小", () => immApplyZoom(1 / 1.25));
 $("#imm-fit").onclick = guard("适应宽度", immFitWidth);
-// 触控板捏合：浏览器把双指捏合映射成 ctrl+wheel；普通滚轮保持原生滚动不受影响
+
+// 触控板捏合：浏览器把双指捏合映射成 ctrl+wheel。
+// 用 exp 映射而不是固定档位 —— 捏得慢就微调，捏得快就跨大步，手感才连续。
 document.querySelector(".imm-left").addEventListener("wheel", (e) => {
   if (!e.ctrlKey || !imm.doc) return;
   e.preventDefault();
-  immApplyZoom(e.deltaY < 0 ? 1.1 : 1 / 1.1);
+  const factor = Math.max(0.8, Math.min(1.25, Math.exp(-e.deltaY * 0.01)));
+  immApplyZoom(factor, e.clientX, e.clientY);
 }, { passive: false });
 
 async function immGo(p) {
