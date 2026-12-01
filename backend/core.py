@@ -955,21 +955,74 @@ def _build_context(results: list[dict]) -> str:
     return "\n\n".join(parts)
 
 
+_proxy_state = {"ts": 0.0, "ok": True}
+_direct_client = {"c": None}
+
+
+def _direct_http_client(timeout):
+    """不读 env 的 httpx client（复用一份，别每次调用都开连接池）。"""
+    if _direct_client["c"] is None:
+        _direct_client["c"] = httpx.Client(trust_env=False, timeout=timeout)
+    return _direct_client["c"]
+
+
+def _proxy_alive() -> bool:
+    """环境变量里的代理还活着吗？60 秒缓存一次。
+
+    踩过的坑：服务进程继承了一份 http_proxy（沙箱 / 临时代理），代理一关，
+    进程里所有请求都变成 APIConnectionError: Connection error. ——
+    表现出来就是「注释失败」「问答失败」，可网络本身是通的。
+    所以这里先探一下端口，死了就绕开 env 直连。
+    """
+    now = time.time()
+    if now - _proxy_state["ts"] < 60:
+        return _proxy_state["ok"]
+    url = (os.environ.get("HTTPS_PROXY") or os.environ.get("https_proxy")
+           or os.environ.get("HTTP_PROXY") or os.environ.get("http_proxy") or "")
+    ok = True
+    if url:
+        import socket
+        import urllib.parse
+        try:
+            p = urllib.parse.urlparse(url)
+            host = p.hostname
+            port = p.port or (443 if p.scheme == "https" else 80)
+            if host:
+                with socket.create_connection((host, port), timeout=0.4):
+                    ok = True
+        except OSError:
+            ok = False
+    if not ok and _proxy_state.get("ok"):
+        # 只在状态翻转时打一行：以后看到「注释失败」先翻日志确认是不是这条
+        import sys
+        print(f"[core] 环境代理 {url} 不可达，改直连", file=sys.stderr, flush=True)
+    _proxy_state.update(ts=now, ok=ok)
+    return ok
+
+
 def _client():
     """构造 DeepSeek 客户端。
 
     timeout 必须显式调大：openai SDK 默认的 connect 超时只有 5 秒。
     在网络需要绕代理 / 跨境线路的情况下，DNS + TCP + TLS 握手很容易超过 5 秒，
     表现出来的就是 APIConnectionError: Connection error.（实测踩过这个坑）
+
+    代理不可达时用 trust_env=False 的 client 直连 —— 否则一份死掉的
+    http_proxy 会让整个应用看起来「全挂了」。
     """
     cfg = load_config()
     if not cfg.get("api_key"):
         raise RuntimeError("尚未配置 DeepSeek API Key，请在右上角「设置」中填写")
+    timeout = httpx.Timeout(connect=20.0, read=300.0, write=60.0, pool=20.0)
+    extra = {}
+    if not _proxy_alive():
+        extra["http_client"] = _direct_http_client(timeout)
     return OpenAI(
         api_key=cfg["api_key"],
         base_url=cfg["base_url"],
-        timeout=httpx.Timeout(connect=20.0, read=300.0, write=60.0, pool=20.0),
+        timeout=timeout,
         max_retries=2,
+        **extra,
     )
 
 
