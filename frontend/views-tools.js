@@ -12,26 +12,44 @@ function openGrades() {
 $("#dash-grades").onclick = guard("打开均分计算", openGrades);
 $("#btn-back-grade").onclick = () => showHome();
 
-function totalOf(list) {
-  let w = 0, s = 0, any = false;
+/* 课程总分只在**所有考核项都出分**时才算。
+
+   以前的算法是「把已有分数的项按权重归一化」，于是 CSI101 只出了占 30% 的
+   Class test（94 分）、期末占 70% 还没考，卡片上就写着「课程总分：94.0」。
+   那不是总分，是「已出分项的加权平均」，放在这里只会误导。
+   权重为 0 的项不影响总分，也不要求出分。 */
+function gradeStats(list) {
+  let w = 0, s = 0, scored = 0, need = 0;
   for (const it of list) {
-    const sc = Number(it.score), wt = Number(it.weight) || 0;
-    if (it.score !== "" && it.score !== null && it.score !== undefined && !isNaN(sc)) {
-      any = true; w += wt; s += wt * sc;
-    }
+    const wt = Number(it.weight) || 0;
+    if (wt <= 0) continue;
+    need++;
+    const sc = it.score;
+    const has = sc !== "" && sc !== null && sc !== undefined && !isNaN(Number(sc));
+    if (has) { scored++; w += wt; s += wt * Number(sc); }
   }
-  return any ? (w ? s / w : null) : null;
+  const complete = need > 0 && scored === need;
+  return { total: complete && w ? s / w : null, scored, need };
+}
+
+function gradeTotalHtml(st) {
+  if (st.total != null) return `课程总分：<b>${st.total.toFixed(1)}</b>`;
+  if (!st.need) return `<span class="muted">待录入分数</span>`;
+  return `<span class="muted">待出分 ${st.scored}/${st.need} 项</span>`;
 }
 
 function refreshOverall() {
-  let sw = 0, ss = 0, cnt = 0;
+  let sw = 0, ss = 0, cnt = 0, pending = 0;
   document.querySelectorAll(".grade-card").forEach(el => {
     const cr = Number(el.dataset.credits) || 0;
     const tt = el.dataset.total;
-    if (cr > 0 && tt !== "") { sw += cr; ss += cr * Number(tt); cnt++; }
+    if (tt === "") { pending++; return; }   // 没出齐的课不进均分（没填学分也一样等）
+    if (cr > 0) { sw += cr; ss += cr * Number(tt); cnt++; }
   });
   $("#overall-score").textContent = sw ? (ss / sw).toFixed(2) : "-";
-  $("#overall-note").textContent = sw ? `已计入 ${cnt} 门课，总学分 ${sw}` : "录入分数和学分后自动计算";
+  $("#overall-note").textContent = sw
+    ? `已计入 ${cnt} 门课${pending ? `，另有 ${pending} 门待出分未计入` : ""}，总学分 ${sw}`
+    : (pending ? `${pending} 门课还没出齐分，出齐后自动计算` : "录入分数和学分后自动计算");
 }
 
 async function renderGrades() {
@@ -98,10 +116,9 @@ function gradeCard(c, comps) {
       const n = Number(sc);
       tr.querySelector(".c-sub").textContent = (sc !== "" && !isNaN(n)) ? (n * w / 100).toFixed(1) : "";
     });
-    const t = totalOf(readItems());
-    card.querySelector(".g-total").innerHTML = t == null
-      ? `<span class="muted">待录入分数</span>` : `课程总分：<b>${t.toFixed(1)}</b>`;
-    card.dataset.total = t == null ? "" : t;
+    const st = gradeStats(readItems());
+    card.querySelector(".g-total").innerHTML = gradeTotalHtml(st);
+    card.dataset.total = st.total == null ? "" : st.total;
     card.dataset.credits = Number(card.querySelector(".g-credits").value) || 0;
     refreshOverall();
   }
@@ -109,7 +126,7 @@ function gradeCard(c, comps) {
   if (!editing) {
     // 常态：纯展示，不可编辑
     card.dataset.credits = c.credits || 0;
-    const t = totalOf(comps);
+    const st = gradeStats(comps);
     for (const it of comps) {
       const tr = document.createElement("tr");
       tr.innerHTML = `
@@ -121,9 +138,8 @@ function gradeCard(c, comps) {
       tbody.appendChild(tr);
     }
     if (!comps.length) tbody.innerHTML = `<tr><td colspan="5" class="muted">暂无考核项：点「编辑」手工添加，或在课程页上传 HandBook 扫描</td></tr>`;
-    card.querySelector(".g-total").innerHTML = t == null
-      ? `<span class="muted">待录入分数</span>` : `课程总分：<b>${t.toFixed(1)}</b>`;
-    card.dataset.total = t == null ? "" : t;
+    card.querySelector(".g-total").innerHTML = gradeTotalHtml(st);
+    card.dataset.total = st.total == null ? "" : st.total;
     card.querySelector(".g-edit").onclick = () => { gradeEdit.add(c.id); renderGrades(); };
   } else {
     const mkRow = (it = { name: "", weight: "", score: "" }) => {
