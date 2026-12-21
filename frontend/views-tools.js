@@ -422,53 +422,100 @@ const imm = { mid: null, courseId: null, doc: null, page: 1, total: 0,
               bitmapScale: 0,        // 位图实际渲染到的比例（比显示高，留给下一次放大）
               renderTask: null };    // 正在跑的 pdf.js 渲染，新的一轮要把它取消
 
-async function openImmersive(m, startPage = 0) {   // startPage=0 表示接着上次读
+/* 打开一份课件：统一走多标签（见 tabs.js）。同一份已经开着就切过去，不会再开一个。 */
+async function openImmersive(m, startPage = 0) {
+  return tabsOpenFile(m, startPage);
+}
+
+/* 把一个页签的课件装进阅读器。
+   页签里缓存了 pdf.js 文档，切回来不用重新下载解析；页码 / 缩放 / 滚动位置由
+   tabsRemember() 存在页签上，这里恢复。只有首次打开才去拉 pdf 和续读进度。 */
+async function immEnterTab(tab, gotoPage = null) {
+  // 慢的加载中途用户又点了别的页签：后面每一步都先看自己还是不是当前页签
+  const stale = () => TABS.active !== tab.id;
   clearTimeout(immPrefetchTimer); immPrefetch = null;   // 别把上一份的位图贴到这一份上
-  Object.assign(imm, { mid: m.id, courseId: m.course_id, doc: null, page: startPage,
-                       total: 0, notes: {}, status: null, editing: false,
-                       lang: immLangPref(),
-                       scale: 1, fitWidth: true,      // 每份资料默认「适应宽度」
-                       zoomAnchor: null, renderScale: 0, bitmapScale: 0, renderTask: null });
-  // 上一份可能是缩放到一半关掉的：残留的预览变换会让新文件以旧比例显示一瞬
+  await inkFlush();                                     // 上一份的圈画按旧 mid 落盘（切页签前已 flush 过，这里是双保险）
+  if (stale()) return;
+  const first = !tab.doc;
+  Object.assign(imm, {
+    mid: tab.mid, courseId: tab.courseId || null, doc: tab.doc, page: tab.page || 0,
+    total: tab.total || 0, notes: tab.notes || {}, status: null, editing: false,
+    lang: immLangPref(),
+    scale: tab.scale || 1, fitWidth: tab.fitWidth !== false,
+    zoomAnchor: null, renderScale: 0, bitmapScale: 0, renderTask: null,
+  });
+  // 上一份可能是缩放到一半切走的：残留的预览变换会让新文件以旧比例显示一瞬
   const st0 = $("#imm-canvas") && $("#imm-canvas").closest(".ink-stage");
   if (st0) { st0.style.transform = ""; st0.style.willChange = ""; }
-  $("#imm-title").textContent = m.orig_name;
+  imm.backTarget = tab.backTarget || null;
+  $("#imm-title").textContent = tab.title || "";
   $("#imm-progress").textContent = "";
-  // 「回到对话」只在本次是从问答引用跳过来时出现。
-  // citeReturnTarget 是「一次性信号」：这里读完立刻清空，
-  // 否则下次从资料库直接打开同一份 PDF，也会莫名其妙冒出这个按钮。
-  imm.backTarget = (citeReturnTarget && citeReturnTarget.isConnected) ? citeReturnTarget : null;
-  citeReturnTarget = null;
   $("#imm-back-chat").classList.toggle("hidden", !imm.backTarget);
-  immApplyCols();                                    // 恢复上次的栏折叠状态
+  immApplyCols();                                       // 恢复上次的栏折叠状态
   $("#imm-total").textContent = "";
-  $("#immersive").classList.remove("hidden");
   $("#imm-note").innerHTML = `<span class="muted">加载中…</span>`;
-  loadNoteInto(m.id, $("#imm-note-body"), $("#imm-note-status"));   // 我的笔记（与阅读器同一份）
-  try {
-    const res = await fetch(`/api/materials/${m.id}/pdf`);
-    const data = await res.arrayBuffer();
-    imm.doc = await pdfjsLib.getDocument({ data }).promise;
-    imm.total = imm.doc.numPages;
-    $("#imm-total").textContent = `/ ${imm.total}`;
-    if (!imm.page) imm.page = (await loadProgress(m.id)) || 1;   // 续读记忆
-    imm.page = Math.min(Math.max(1, imm.page), imm.total);
-    $("#imm-page-input").value = imm.page;
-    inkAttach("#imm-ink-stage", m.id, $("#imm-ink-status"), () => imm.page);
-    // 目录（内嵌书签）：后台加载，不阻塞首屏渲染
-    loadOutline(m.id).then(items => {
-      renderOutline($("#imm-toc-list"), items, imm.page, (page) => { if (page) immGo(page); });
-    });
-    await renderImmPage();
-    await inkGotoPage(imm.page);
-  } catch (err) {
-    $("#imm-note").innerHTML = `<span class="muted">课件加载失败：${esc(err.message)}</span>`;
-    return;
+  loadNoteInto(tab.mid, $("#imm-note-body"), $("#imm-note-status"));   // 我的笔记（与阅读器同一份）
+
+  if (first) {
+    try {
+      const res = await fetch(`/api/materials/${tab.mid}/pdf`);
+      if (!res.ok) throw new Error("资料不存在或已删除");
+      const data = await res.arrayBuffer();
+      tab.doc = await pdfjsLib.getDocument({ data }).promise;
+      tab.total = tab.doc.numPages;
+    } catch (err) {
+      $("#imm-note").innerHTML = `<span class="muted">课件加载失败：${esc(err.message)}</span>`;
+      return;
+    }
+    if (stale()) return;
+    imm.doc = tab.doc;
+    imm.total = tab.total;
+    if (!imm.page) imm.page = (await loadProgress(tab.mid)) || 1;   // 续读记忆
   }
+  if (stale()) return;
+  imm.page = Math.min(Math.max(1, imm.page), imm.total || 1);
+  $("#imm-total").textContent = `/ ${imm.total}`;
+  $("#imm-page-input").value = imm.page;
+  inkAttach("#imm-ink-stage", tab.mid, $("#imm-ink-status"), () => imm.page);
+
+  // 目录（内嵌书签）：每个页签只拉一次，切回来直接重画
+  const paintOutline = (items) => renderOutline($("#imm-toc-list"), items || [], imm.page,
+    (page) => { if (page) immGo(page); });
+  if (tab.outline) {
+    paintOutline(tab.outline);
+  } else {
+    loadOutline(tab.mid).then(items => { tab.outline = items || []; paintOutline(tab.outline); });
+  }
+
+  await renderImmPage();
+  if (stale()) return;
+  await inkGotoPage(imm.page);
+  if (stale()) return;
   await refreshImmNotes();
-  // 打开界面**不**自动生成注释（原先每次打开都会触发全量补齐，白耗 API 额度）。
-  // 但如果别处正在跑（比如列表页点了「注释」），就跟着轮询把进度刷出来。
-  if (imm.status && imm.status.running) startImmPoll();
+  if (stale()) return;
+  // 切回已看过的页签：恢复上次滚到的位置（首次打开从头看）
+  const box = document.querySelector(".imm-left");
+  if (!first && box) { box.scrollLeft = tab.scrollLeft || 0; box.scrollTop = tab.scrollTop || 0; }
+  tab.loaded = true;
+  if (gotoPage) await immGo(gotoPage);
+}
+
+/* 切页签 / 关页签前，把留在「编辑注释」里没点保存的内容存掉（不然切走就丢了） */
+async function immSettleEdits() {
+  const wrap = $("#imm-note-edit-wrap");
+  if (!wrap || wrap.classList.contains("hidden")) return;
+  const content = ($("#imm-note-textarea").value || "").trim();
+  if (content && imm.mid && imm.page) {
+    try {
+      await api(`/api/materials/${imm.mid}/notes/${imm.page}`, {
+        method: "PUT", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ content, lang: imm.lang }),
+      });
+    } catch (e) { /* 存不上也不拦着切页签，原样留在编辑器里 */ }
+  }
+  wrap.classList.add("hidden");
+  $("#imm-note").classList.remove("hidden");
+  $("#imm-note-edit").classList.toggle("hidden", !imm.notes[imm.page]);
 }
 
 function startImmPoll() {
@@ -481,15 +528,9 @@ function startImmPoll() {
 function stopImmPoll() {
   if (imm.poll) { clearInterval(imm.poll); imm.poll = null; }
 }
+/* 阅读器里的「关闭」= 关掉当前这个页签。切到「主页」只是盖住不关，只有 × 和这里才是真关 */
 function closeImmersive() {
-  stopImmPoll();
-  flushNote();                                   // 未保存的笔记立即落盘
-  inkFlush();
-  $("#immersive").classList.add("hidden");
-  imm.doc = null;
-  // 预取的位图属于这份文档，留着只会占内存，也可能贴到下一份文档上
-  clearTimeout(immPrefetchTimer);
-  immPrefetch = null;
+  return tabsClose(TABS.active);
 }
 $("#imm-close").onclick = closeImmersive;
 
@@ -565,22 +606,24 @@ $("#imm-notes-hide").onclick = guard("收起右侧栏", () => immToggleCol("note
 
 // 从引用跳过来之后回到那条问答：关阅读器 + 把消息滚到视口中间并闪一下。
 // 用 imm.backTarget 而不是全局 citeReturnTarget —— 后者在打开时已被消费清空。
-$("#imm-back-chat").onclick = guard("回到对话", () => {
+$("#imm-back-chat").onclick = guard("回到对话", async () => {
   const target = imm.backTarget;
-  closeImmersive();
+  const cur = TABS.list.find((x) => x.id === TABS.active);
+  if (cur) cur.backTarget = null;
+  imm.backTarget = null;
+  $("#imm-back-chat").classList.add("hidden");
+  await tabsActivate("home");             // 回主页页签（文件页签留着）
   if (target && target.isConnected) {
     target.scrollIntoView({ block: "center", behavior: "smooth" });
     target.classList.add("msg-flash");
     setTimeout(() => target.classList.remove("msg-flash"), 1400);
   }
-  imm.backTarget = null;
-  $("#imm-back-chat").classList.add("hidden");
 });
 
 // 键盘：注册到全局分发器（以前这里和阅读器各管一套，导致方向键一次跳两页）
 onGlobalKey(({ key, typing }) => {
   if ($("#immersive").classList.contains("hidden")) return false;
-  if (key === "Escape") { closeImmersive(); return true; }
+  if (key === "Escape") { tabsActivate("home"); return true; }   // 回主页页签，不关文件
   if (typing) return false;                    // 输入框里不拦截任何键：返回 false 才不会 preventDefault
   if (key === "ArrowLeft" || key === "PageUp") { immGo(imm.page - 1); return true; }
   if (key === "ArrowRight" || key === "PageDown") { immGo(imm.page + 1); return true; }

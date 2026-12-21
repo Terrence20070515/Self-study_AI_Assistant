@@ -4,9 +4,11 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>Self-Learning Space</title>
-<link rel="stylesheet" href="main.css?v=20261129S">
+<link rel="stylesheet" href="main.css?v=20261221b">
 </head>
 <body>
+<!-- 顶部标签栏：主页 + 每份打开的文件（只有手动点 × 才关） -->
+<div id="tabbar" class="tabbar"></div>
 <div class="layout">
   <!-- 侧栏 -->
   <aside class="sidebar">
@@ -822,7 +824,7 @@
         <span id="imm-zoom-pct" class="imm-zoom-pct" title="当前缩放 · 触控板捏合可对着指针缩放">100%</span>
         <button id="imm-zoom-in" class="btn btn-ghost btn-sm" title="放大（以视图中心为基准）">＋</button>
         <button id="imm-fit" class="btn btn-ghost btn-sm" title="适应窗口宽度">适应宽度</button>
-        <button id="imm-close" class="btn btn-ghost btn-sm">关闭</button>
+        <button id="imm-close" class="btn btn-ghost btn-sm" title="关掉这个资料页签（回主页不会关）">关闭标签</button>
       </span>
     </div>
     <div class="imm-body">
@@ -907,17 +909,18 @@
     }, 3000);
   });
 </script>
-<script src="core.js?v=20261129S"></script>
-  <script src="views-home.js?v=20261129S"></script>
-  <script src="views-course.js?v=20261129S"></script>
-  <script src="views-quiz.js?v=20261129S"></script>
-  <script src="views-quizpage.js?v=20261129S"></script>
-  <script src="views-asm.js?v=20261129S"></script>
-  <script src="views-wrong.js?v=20261129S"></script>
-  <script src="views-map.js?v=20261129S"></script>
-  <script src="views-sqltrain.js?v=20261129S"></script>
-  <script src="views-cheat.js?v=20261129S"></script>
-  <script src="views-tools.js?v=20261208b"></script>
-  <script src="main.js?v=20261129S"></script>
+<script src="core.js?v=20261221b"></script>
+  <script src="views-home.js?v=20261221b"></script>
+  <script src="views-course.js?v=20261221b"></script>
+  <script src="views-quiz.js?v=20261221b"></script>
+  <script src="views-quizpage.js?v=20261221b"></script>
+  <script src="views-asm.js?v=20261221b"></script>
+  <script src="views-wrong.js?v=20261221b"></script>
+  <script src="views-map.js?v=20261221b"></script>
+  <script src="views-sqltrain.js?v=20261221b"></script>
+  <script src="views-cheat.js?v=20261221b"></script>
+  <script src="views-tools.js?v=20261221b"></script>
+  <script src="tabs.js?v=20261221b"></script>
+  <script src="main.js?v=20261221b"></script>
 </body>
 </html>
