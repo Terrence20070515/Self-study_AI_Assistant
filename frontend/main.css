@@ -825,12 +825,17 @@ label.btn { display: inline-flex; align-items: center; }
   user-select: text; -webkit-user-select: text;
   color: transparent; line-height: 1; overflow: hidden; z-index: 1;
 }
-.ink-stage .text-layer .tl-item {
-  position: absolute; white-space: pre; transform-origin: 0 0;
+/* pdf.js 官方文本层生成的是裸 span / br（没有类名）：位置与字号由它内联写死 */
+.ink-stage .text-layer > span,
+.ink-stage .text-layer > br {
+  position: absolute; white-space: pre; transform-origin: 0% 0%;
+  color: transparent; cursor: text;
   -webkit-user-select: text; user-select: text;
-  /* 不裁的话字形会溢出盒子，命中区比 getBoundingClientRect 大 2~5px，
-     点在视觉空白处也会命中这一行（实测）。文字本身是透明的，裁掉不影响显示 */
-  overflow: hidden;
+}
+/* 换行符 br 会被浏览器按 17px 高的小方块画进选区 —— 在画布左边缘留下一条竖蓝条。
+   压成零高就不画了（选中的文字里照样有换行，复制不受影响） */
+.ink-stage .text-layer > br {
+  height: 0; line-height: 0; font-size: 0;
 }
 /* 原生选中高亮：文字层本身是透明的，所以只需让选区背景可见 */
 .ink-stage .text-layer ::selection { background: rgba(64,128,232,.35); }

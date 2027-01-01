@@ -1604,72 +1604,18 @@ async function renderTextLayer(page, viewport) {
   try { tc = await page.getTextContent(); }
   catch (e) { container.innerHTML = ""; return; }
   container.innerHTML = "";
-  container.style.width = viewport.width + "px";
-  container.style.height = viewport.height + "px";
-  const vt = viewport.transform;
-  const frag = document.createDocumentFragment();
-  for (const item of (tc.items || [])) {
-    if (!item.str) continue;
-    const t = _applyTransform(vt, item.transform);
-    const fontSize = Math.max(1, Math.hypot(t[0], t[1]));
-    const span = document.createElement("span");
-    span.className = "tl-item";
-    span.textContent = item.str;
-    span.style.left = t[4] + "px";
-    // 盒子上沿对齐到文字的**视觉顶部**（基线上方约 0.82 倍字高），而不是从基线往上
-    // 整整一个字高 —— 后者会让盒子比视觉文字高出一截，和上一行的盒子重叠，
-    // 拖选时指针落在重叠区就会被判成上一行，表现就是「动不动往上多选一行」。
-    span.style.top = (t[5] - fontSize * 0.82) + "px";
-    span.style.height = (fontSize * 0.9) + "px";
-    span.style.lineHeight = "1";
-    span.style.fontSize = fontSize + "px";
-    span.dataset.w = String((item.width || 0) * Math.hypot(vt[0], vt[1]));   // PDF 里的原始宽度
-    frag.appendChild(span);
-  }
-  container.appendChild(frag);
-  // 字宽校正：浏览器字体的宽度和 PDF 里的实际宽度对不上，逐块累积会让相邻块**互相重叠**
-  // （实测首行块间重叠 5.6~15px），鼠标落进重叠区就选不准，视觉上文字也会从位图漂开。
-  // 用 scaleX 把每块压到 PDF 原始宽度 —— 这正是 pdf.js 官方 textLayer 的做法。
-  // 先批量读宽度、再批量写，避免边读边写触发反复重排。
-  const spans = [...container.querySelectorAll(".tl-item")];
-  const measured = spans.map(s => s.getBoundingClientRect().width);
-  spans.forEach((s, i) => {
-    const w = Number(s.dataset.w || 0);
-    if (w > 0.5 && measured[i] > 0.5) {
-      s.style.transform = `scaleX(${(w / measured[i]).toFixed(4)})`;
-    }
+  // 用 pdf.js 官方的文本层（3.11 的 renderTextLayer）：
+  //   位置/字号按页面的 fontFamily 实际 ascent 算，字宽用 canvas 实测后 scaleX 校正，
+  //   连空格、换行、旋转都处理了。以前是手搓「基线 - 0.82 字高 + 整项 scaleX」，
+  //   再把行盒往上扩到中点，选中高亮比字高一大截、点选老偏到相邻行（用户：选中不精准）。
+  // 官方实现要求容器上带 --scale-factor = viewport.scale（位置用 calc(var(--scale-factor)*x) 算）。
+  container.style.setProperty("--scale-factor", String(viewport.scale));
+  const task = pdfjsLib.renderTextLayer({
+    textContentSource: tc,     // { items, styles }
+    container,
+    viewport,
   });
-
-  // 行间空白归属：PDF 的行距常常远大于字高（标题到正文尤其明显），拖动时指针落在
-  // 空白处，浏览器会把选择起点吸附到**上一行**（实测点标题下方 8~40px 仍选中标题），
-  // 表现就是「只想选下面一行，却把上面一行也带上了」。
-  // 这里把每行的盒子**向上扩到与上一行间隙的中点**，空白区就变成「离谁近选谁」。
-  // 只处理明显间隙（>6px），普通行距不动，避免盒子互相重叠反而更糟。
-  const rows = new Map();
-  spans.forEach(s => {
-    const k = Math.round(parseFloat(s.style.top) || 0);
-    if (!rows.has(k)) rows.set(k, []);
-    rows.get(k).push(s);
-  });
-  const rowTops = [...rows.keys()].sort((a, b) => a - b);
-  for (let i = 1; i < rowTops.length; i++) {
-    const prev = rows.get(rowTops[i - 1])[0];
-    const cur = rows.get(rowTops[i])[0];
-    const prevTop = parseFloat(prev.style.top) || 0;
-    const prevH = parseFloat(prev.style.height) || 0;
-    const curTop = parseFloat(cur.style.top) || 0;
-    const curH = parseFloat(cur.style.height) || 0;
-    const gap = curTop - (prevTop + prevH);
-    if (gap > 6) {
-      // 一口气扩到中点（gap * 0.5 天然不会碰到上一行），
-      // 再用 2 倍字高兜住「页尾大段空白」——那种情况不该把盒子拉到几十像素高
-      const grow = Math.min(gap * 0.5, curH * 2);
-      rows.get(rowTops[i]).forEach(s => {
-        s.style.top = ((parseFloat(s.style.top) || 0) - grow) + "px";
-        s.style.height = ((parseFloat(s.style.height) || 0) + grow) + "px";
-      });
-    }
-  }
+  await task.promise;
 }
 
 // ---------- PDF 目录（内嵌书签）----------
